@@ -16,14 +16,21 @@ Environment=HEXCASTER_MODEL=@CMAKE_INSTALL_FULL_LOCALSTATEDIR@/lib/hexcaster/mod
 Environment=HEXCASTER_INPUT=hw:CARD=i2,DEV=0
 Environment=HEXCASTER_OUTPUT=hw:CARD=sndrpihifiberry,DEV=0
 Environment=HEXCASTER_QUALITY=auto
-Environment=HEXCASTER_BUFFER=128
+# 256 frames is the provisional safe period size. See
+# docs/PI5_I2S_DMA_FAILURE.md before lowering this to 128 on a Pi 5.
+Environment=HEXCASTER_BUFFER=256
 Environment=HEXCASTER_INPUT_LEVEL_DBU=11.63
 Environment=HEXCASTER_EXTRA_ARGS=
 EnvironmentFile=-@CMAKE_INSTALL_FULL_SYSCONFDIR@/hexcaster/hexcaster.env
 
 ExecStartPre=/usr/bin/test -r ${HEXCASTER_MODEL}
 ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/hexcaster --model ${HEXCASTER_MODEL} --input-device ${HEXCASTER_INPUT} --output-device ${HEXCASTER_OUTPUT} --input-level-dbu ${HEXCASTER_INPUT_LEVEL_DBU} --nam-quality ${HEXCASTER_QUALITY} --buffer ${HEXCASTER_BUFFER} $HEXCASTER_EXTRA_ARGS
-Restart=on-failure
+# Automatic restart stays off while the Pi 5 I2S DMA failure is under
+# investigation: each restart re-runs the I2S start path, and repeating that
+# after a fault is how the kernel oops is provoked. Re-enable only once the
+# fail-fast exit status is wired to RestartPreventExitStatus.
+# See docs/PI5_I2S_DMA_FAILURE.md.
+Restart=no
 RestartSec=2
 TimeoutStopSec=5
 KillSignal=SIGTERM

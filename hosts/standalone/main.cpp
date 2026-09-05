@@ -20,6 +20,7 @@
 #endif
 
 #include "level_meter.h"
+#include "drift_monitor.h"
 
 #include <atomic>
 #include <csignal>
@@ -61,6 +62,9 @@ struct Args {
     std::string  midiDevice;                    // empty = MIDI disabled
     unsigned int sampleRate     = 48000;
     unsigned int bufferFrames   = 128;
+    unsigned int periods        = 2;
+    hexcaster::AlsaAudioEngine::XrunPolicy xrunPolicy =
+        hexcaster::AlsaAudioEngine::XrunPolicy::Freewheel;
     float        gainDb                = 0.f;
     float        inputLevelDBu         = hexcaster::kDefaultInterfaceInputLevelDBu;
     float        gateThresholdDb      = -60.f;
@@ -90,6 +94,9 @@ static void printUsage(const char* prog)
         "  --output-device <dev>       Output audio device\n"
         "  --sample-rate <Hz>          Sample rate  [default: 48000]\n"
         "  --buffer <frames>           Buffer size in frames  [default: 128]\n"
+        "  --periods <n>               ALSA periods per buffer  [default: 2]\n"
+        "  --xrun-policy <mode>        On xrun: freewheel (keep running) or\n"
+        "                              fail-fast (stop for diagnosis)  [freewheel]\n"
         "  --gain <dB>                 Initial model-relative input trim  [-12, +12] dB  [0]\n"
         "  --input-level-dbu <dBu>     Capture-interface level at 0 dBFS  [default: 11.63]\n"
         "  --gate-threshold <dB>       Noise gate threshold  [-80, 0] dB  [default: -60]\n"
@@ -204,6 +211,24 @@ static bool parseArgs(int argc, char** argv, Args& args)
         } else if (std::strcmp(key, "--buffer") == 0) {
             const char* v = nextArg(); if (!v) return false;
             args.bufferFrames = static_cast<unsigned int>(std::atoi(v));
+        } else if (std::strcmp(key, "--periods") == 0) {
+            const char* v = nextArg(); if (!v) return false;
+            const int p = std::atoi(v);
+            if (p < 2) {
+                std::fprintf(stderr, "Error: --periods must be at least 2, got %d\n", p);
+                return false;
+            }
+            args.periods = static_cast<unsigned int>(p);
+        } else if (std::strcmp(key, "--xrun-policy") == 0) {
+            const char* v = nextArg(); if (!v) return false;
+            if (std::strcmp(v, "freewheel") == 0) {
+                args.xrunPolicy = hexcaster::AlsaAudioEngine::XrunPolicy::Freewheel;
+            } else if (std::strcmp(v, "fail-fast") == 0) {
+                args.xrunPolicy = hexcaster::AlsaAudioEngine::XrunPolicy::FailFast;
+            } else {
+                std::fprintf(stderr, "Error: --xrun-policy must be freewheel or fail-fast\n");
+                return false;
+            }
         } else if (std::strcmp(key, "--gain") == 0) {
             const char* v = nextArg(); if (!v) return false;
             args.gainDb = static_cast<float>(std::atof(v));
@@ -462,11 +487,12 @@ int main(int argc, char** argv)
     audioConfig.outputDevice   = args.outputDevice;
     audioConfig.sampleRate     = args.sampleRate;
     audioConfig.bufferFrames   = args.bufferFrames;
-    audioConfig.periods        = 2;
+    audioConfig.periods        = args.periods;
     audioConfig.inputChannel   = args.inputChannel;
     audioConfig.outputChannels = 0x3;
 
     hexcaster::AlsaAudioEngine engine;
+    engine.setXrunPolicy(args.xrunPolicy);
     if (!engine.open(audioConfig)) {
         std::fprintf(stderr, "Error: %s\n", engine.errorMessage().c_str());
         return 1;
@@ -542,6 +568,17 @@ int main(int argc, char** argv)
     std::signal(SIGTERM, handleSignal);
 
     // -------------------------------------------------------------------------
+    // Drift monitor
+    //
+    // Samples playback buffer occupancy off the audio thread to estimate the
+    // capture-vs-playback clock offset, and drains the audio thread's event
+    // ring so xruns are reported without any logging in the RT path.
+    // -------------------------------------------------------------------------
+
+    hexcaster::DriftMonitor driftMonitor(engine.stats(), engine.actualSampleRate());
+    driftMonitor.start();
+
+    // -------------------------------------------------------------------------
     // TUI mode vs headless mode
     // -------------------------------------------------------------------------
 
@@ -582,6 +619,11 @@ int main(int argc, char** argv)
             d.eqLowShelfGain       = params.get(hexcaster::ParamId::LowShelfGain_dB);
             d.inputLevelDb         = inputMeter.getPeakDb();
             d.outputLevelDb        = outputMeter.getPeakDb();
+            d.playbackStarvations  = engine.stats().playbackStarvations();
+            d.captureXruns         = engine.stats().captureXruns();
+            d.playbackFillFrames   = engine.stats().lastPlaybackFill();
+            d.peakCycleMs          =
+                static_cast<float>(engine.stats().maxCycleNs()) / 1e6f;
             return d;
         };
 
@@ -643,6 +685,10 @@ int main(int argc, char** argv)
     // -------------------------------------------------------------------------
     // Shared shutdown sequence (both modes)
     // -------------------------------------------------------------------------
+
+    // Stopping the monitor drains any remaining events and prints the run
+    // summary, including the playback-restart counter that must stay at zero.
+    driftMonitor.stop();
 
     midiInput.stop();
     midiInput.close();

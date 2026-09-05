@@ -3,10 +3,22 @@
 #include <alsa/asoundlib.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
+#include <time.h>
 
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
+
+// Linux-only errno values that ALSA reports. Defined here so this file still
+// compiles on hosts whose <cerrno> lacks them; the Pi build uses the real ones.
+#ifndef ESTRPIPE
+#define ESTRPIPE ESPIPE
+#endif
+#ifndef EBADFD
+#define EBADFD EBADF
+#endif
 
 namespace hexcaster {
 
@@ -50,8 +62,44 @@ bool AlsaAudioEngine::open(const Config& config)
     if (!openHandle(config_.outputDevice, false, playbackHandle_, playbackChannels_, playbackFmt_))
         return false;
 
+    // The two handles negotiate independently, even on the same card, so their
+    // results have to be reconciled before the loop can transfer a fixed frame
+    // count each cycle.
+
+    // A rate disagreement is unrecoverable here: the loop moves equal frame
+    // counts both ways, so mismatched rates would drift without bound. This
+    // used to be hidden by a single shared field that playback overwrote.
+    if (captureRate_ != playbackRate_) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+            "Capture rate %u Hz does not match playback rate %u Hz",
+            captureRate_, playbackRate_);
+        errorMsg_ = buf;
+        return false;
+    }
+
+    // A period disagreement is survivable: transfer the smaller of the two per
+    // cycle. Differing channel counts can lead the same card to grant
+    // different period sizes on each handle, so this must not be fatal.
+    transferFrames_ = capturePeriod_ < playbackPeriod_
+        ? capturePeriod_ : playbackPeriod_;
+
+    if (capturePeriod_ != playbackPeriod_) {
+        std::fprintf(stderr,
+            "Note: capture period %u frames, playback period %u frames; "
+            "transferring %u frames per cycle.\n",
+            capturePeriod_, playbackPeriod_, transferFrames_);
+    }
+
+    // Keep roughly one transfer queued ahead of the DAC: enough to absorb
+    // scheduling jitter, small enough to stay inside the latency budget.
+    // Clamped below the buffer so a starvation skip is always positive.
+    playbackTargetFill_ = transferFrames_;
+    if (playbackTargetFill_ >= playbackBuffer_ && playbackBuffer_ > 1)
+        playbackTargetFill_ = playbackBuffer_ / 2;
+
     // Pre-allocate raw interleaved buffers using actual negotiated format sizes
-    const int frames = static_cast<int>(actualFrames_);
+    const int frames = static_cast<int>(transferFrames_);
     captureRaw_.assign(
         static_cast<std::size_t>(frames) * captureChannels_ * bytesPerSample(captureFmt_), 0);
     playbackRaw_.assign(
@@ -85,7 +133,8 @@ bool AlsaAudioEngine::openHandle(const std::string& device, bool isCapture,
         return false;
     }
 
-    // Format probe list -- S16_LE first as it has universal USB support.
+    // Format probe list -- S24_3LE first (the iRig capture format), falling
+    // back to formats with universal support. S24_3LE is skipped for playback.
     // The ProcessCallback always receives float; conversion happens at the edge.
     const struct { snd_pcm_format_t alsa; SampleFormat our; const char* name; } formats[] = {
         { SND_PCM_FORMAT_S24_3LE,  SampleFormat::Int24Packed,   "S24_3LE"  },
@@ -103,7 +152,7 @@ bool AlsaAudioEngine::openHandle(const std::string& device, bool isCapture,
         snd_pcm_hw_params_any(handle, hw);
 
         if (!isCapture && f.alsa == SND_PCM_FORMAT_S24_3LE)
-            continue; // Don't accept 3-bit format on playback
+            continue; // Don't accept the 3-byte packed format on playback
         if (snd_pcm_hw_params_set_access(handle, hw, SND_PCM_ACCESS_RW_INTERLEAVED) < 0)
             continue;
         if (snd_pcm_hw_params_set_format(handle, hw, f.alsa) < 0)
@@ -113,7 +162,6 @@ bool AlsaAudioEngine::openHandle(const std::string& device, bool isCapture,
         unsigned int rate = config_.sampleRate;
         if (snd_pcm_hw_params_set_rate_near(handle, hw, &rate, nullptr) < 0)
             continue;
-        actualRate_ = rate;
 
         // Channels -- try requested count, fall back to min/max
         if (snd_pcm_hw_params_set_channels(handle, hw, channels) < 0) {
@@ -144,14 +192,32 @@ bool AlsaAudioEngine::openHandle(const std::string& device, bool isCapture,
             continue;
         }
 
+        // Read back what the device actually granted rather than assuming the
+        // requested values took: the buffer size in particular is needed to
+        // detect playback starvation, and periods_near may be adjusted.
+        snd_pcm_uframes_t grantedPeriod = periodSize;
+        snd_pcm_uframes_t grantedBuffer = 0;
+        snd_pcm_hw_params_get_period_size(hw, &grantedPeriod, nullptr);
+        snd_pcm_hw_params_get_buffer_size(hw, &grantedBuffer);
+
         fmt = f.our;
-        actualFrames_ = static_cast<unsigned int>(periodSize);
+        if (isCapture) {
+            captureRate_   = rate;
+            capturePeriod_ = static_cast<unsigned int>(grantedPeriod);
+            captureBuffer_ = static_cast<unsigned long>(grantedBuffer);
+        } else {
+            playbackRate_   = rate;
+            playbackPeriod_ = static_cast<unsigned int>(grantedPeriod);
+            playbackBuffer_ = static_cast<unsigned long>(grantedBuffer);
+        }
         configured = true;
 
         std::fprintf(stderr,
-            "ALSA %s: device=%s format=%s channels=%u rate=%u period=%u\n",
+            "ALSA %s: device=%s format=%s channels=%u rate=%u period=%lu buffer=%lu\n",
             isCapture ? "capture " : "playback",
-            device.c_str(), f.name, channels, actualRate_, actualFrames_);
+            device.c_str(), f.name, channels, rate,
+            static_cast<unsigned long>(grantedPeriod),
+            static_cast<unsigned long>(grantedBuffer));
         break;
     }
 
@@ -165,13 +231,63 @@ bool AlsaAudioEngine::openHandle(const std::string& device, bool isCapture,
     }
 
     // SW params: start when the first period is written/read
+    const snd_pcm_uframes_t period =
+        isCapture ? capturePeriod_ : playbackPeriod_;
+
     snd_pcm_sw_params_t* sw = nullptr;
     snd_pcm_sw_params_alloca(&sw);
     snd_pcm_sw_params_current(handle, sw);
-    snd_pcm_sw_params_set_start_threshold(handle, sw, actualFrames_);
-    snd_pcm_sw_params_set_avail_min(handle, sw, actualFrames_);
-    if (snd_pcm_sw_params(handle, sw) < 0) {
-        std::fprintf(stderr, "Warning: sw_params failed for %s\n", device.c_str());
+    snd_pcm_sw_params_set_start_threshold(handle, sw, period);
+    snd_pcm_sw_params_set_avail_min(handle, sw, period);
+
+    if (!isCapture) {
+        // Free-running playback. With stop_threshold at the boundary the
+        // kernel never issues trigger(STOP) on underrun, so writei never
+        // returns -EPIPE and the RP1 DesignWare DMA restart path -- which
+        // oopses this kernel (raspberrypi/linux#7320, #7322) -- cannot be
+        // reached from an xrun. Starvation is instead detected in software
+        // and corrected with snd_pcm_forward().
+        snd_pcm_uframes_t boundary = 0;
+        int err = snd_pcm_sw_params_get_boundary(sw, &boundary);
+        if (err < 0 || boundary == 0) {
+            errorMsg_ = std::string("Could not query ALSA boundary for '")
+                      + device + "': " + snd_strerror(err);
+            snd_pcm_close(handle);
+            handle = nullptr;
+            return false;
+        }
+
+        err = snd_pcm_sw_params_set_stop_threshold(handle, sw, boundary);
+        if (err < 0) {
+            errorMsg_ = std::string("Could not disable playback auto-stop on '")
+                      + device + "': " + snd_strerror(err);
+            snd_pcm_close(handle);
+            handle = nullptr;
+            return false;
+        }
+
+        // Silence-fill played-out ring space so a starved stream emits silence
+        // instead of replaying stale audio while it free-runs. A silence_size
+        // of boundary (paired with a zero threshold) is ALSA's idiom for
+        // "always silence-fill everything ahead of appl_ptr"; a smaller value
+        // would only fill up to that many frames and let stale audio through.
+        snd_pcm_sw_params_set_silence_threshold(handle, sw, 0);
+        snd_pcm_sw_params_set_silence_size(handle, sw, boundary);
+    }
+
+    const int swErr = snd_pcm_sw_params(handle, sw);
+    if (swErr < 0) {
+        // For playback this is fatal: without the settings above, an underrun
+        // stops the stream and the next write restarts DMA.
+        if (!isCapture) {
+            errorMsg_ = std::string("sw_params failed for playback device '")
+                      + device + "': " + snd_strerror(swErr);
+            snd_pcm_close(handle);
+            handle = nullptr;
+            return false;
+        }
+        std::fprintf(stderr, "Warning: sw_params failed for %s: %s\n",
+                     device.c_str(), snd_strerror(swErr));
     }
 
     return true;
@@ -201,6 +317,16 @@ void AlsaAudioEngine::run()
         return;
     }
 
+    failed_ = false;
+
+    // Lock the process image into RAM. The service unit already grants
+    // LimitMEMLOCK=infinity; a major fault mid-block costs far more than the
+    // 128-frame period budget of 2.67 ms.
+    if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
+        std::fprintf(stderr, "Warning: mlockall failed (%s); page faults may cause xruns.\n",
+                     std::strerror(errno));
+    }
+
     // Request SCHED_FIFO real-time priority (best-effort)
     {
         struct sched_param sp{};
@@ -215,6 +341,8 @@ void AlsaAudioEngine::run()
     }
 
     // Streams are always on separate devices -- prepare both independently.
+    // This is the one permitted playback prepare: the stream is in SETUP and
+    // has never been started, so no DMA restart is involved.
     snd_pcm_prepare(captureHandle_);
     snd_pcm_prepare(playbackHandle_);
 
@@ -223,26 +351,61 @@ void AlsaAudioEngine::run()
 
     running_.store(true, std::memory_order_release);
 
-    const int frames = static_cast<int>(actualFrames_);
+    const int frames = static_cast<int>(transferFrames_);
 
     std::fprintf(stderr,
-        "Audio engine running: in=%s out=%s rate=%u frames=%d\n",
+        "Audio engine running: in=%s out=%s rate=%u frames=%d policy=%s\n",
         config_.inputDevice.c_str(), config_.outputDevice.c_str(),
-        actualRate_, frames);
+        captureRate_, frames,
+        xrunPolicy_ == XrunPolicy::FailFast ? "fail-fast" : "freewheel");
 
     while (running_.load(std::memory_order_acquire)) {
+
+        const uint64_t cycleStart = nowNs();
 
         // --- Capture ---
         snd_pcm_sframes_t n = snd_pcm_readi(captureHandle_, captureRaw_.data(), frames);
 
         if (n < 0) {
-            std::fprintf(stderr, "Capture error: %s -- recovering\n", snd_strerror(static_cast<int>(n)));
-            if (!recoverBoth()) break;
-            continue;
+            const int err = static_cast<int>(n);
+
+            if (err == -EINTR || err == -EAGAIN) {
+                stats_.countInterrupted();
+                stats_.pushEvent(cycleStart, EngineEventKind::Interrupted, err);
+                continue;
+            }
+
+            if (err == -ESTRPIPE) {
+                stats_.countSuspend();
+                stats_.pushEvent(cycleStart, EngineEventKind::Suspended, err);
+                if (!resumeStream(captureHandle_, true)) break;
+                continue;
+            }
+
+            if (err == -EPIPE) {
+                stats_.countCaptureXrun();
+                stats_.pushEvent(cycleStart, EngineEventKind::CaptureXrun, err);
+                if (xrunPolicy_ == XrunPolicy::FailFast) {
+                    fail("Capture overrun with --xrun-policy=fail-fast");
+                    break;
+                }
+                if (!recoverCapture()) break;
+                continue;
+            }
+
+            fail(std::string("Capture failed: ") + snd_strerror(err));
+            stats_.pushEvent(cycleStart, EngineEventKind::CaptureRecoverFailed, err);
+            break;
         }
 
         // Short read -- skip block, don't write garbage to output
-        if (n != frames) continue;
+        if (n != frames) {
+            stats_.countShortRead();
+            stats_.pushEvent(cycleStart, EngineEventKind::ShortRead, 0, n);
+            continue;
+        }
+
+        stats_.addFramesRead(n);
 
         // --- Convert capture -> mono float ---
         deinterleaveCapture(captureRaw_.data(), monoBuffer_.data(),
@@ -255,14 +418,34 @@ void AlsaAudioEngine::run()
         interleavePlayback(monoBuffer_.data(), playbackRaw_.data(),
                             frames, playbackChannels_, config_.outputChannels);
 
+        // --- Playback occupancy: detect and correct starvation before writing
+        if (!servicePlaybackFill(cycleStart)) break;
+
         // --- Playback ---
         n = snd_pcm_writei(playbackHandle_, playbackRaw_.data(), frames);
 
         if (n < 0) {
-            std::fprintf(stderr, "Playback error: %s -- recovering\n", snd_strerror(static_cast<int>(n)));
-            if (!recoverBoth()) break;
-            continue;
+            const int err = static_cast<int>(n);
+
+            if (err == -EINTR || err == -EAGAIN) {
+                stats_.countInterrupted();
+                stats_.pushEvent(cycleStart, EngineEventKind::Interrupted, err);
+                continue;
+            }
+
+            // Any other playback error is fatal by design. Recovering would
+            // mean dropping and re-preparing the stream, which is exactly the
+            // DMA restart that crashes this kernel. -EPIPE in particular
+            // should be unreachable now that stop_threshold is at the
+            // boundary; seeing it means the sw_params did not take effect.
+            stats_.pushEvent(cycleStart, EngineEventKind::PlaybackError, err);
+            fail(std::string("Playback failed: ") + snd_strerror(err) +
+                 " (not recovered -- restarting I2S DMA is unsafe on this kernel)");
+            break;
         }
+
+        stats_.addFramesWritten(n);
+        stats_.recordCycle(nowNs() - cycleStart);
     }
 
     std::fprintf(stderr, "Audio engine stopped.\n");
@@ -297,44 +480,176 @@ void AlsaAudioEngine::close()
 }
 
 // ---------------------------------------------------------------------------
-// recoverBoth()
-// Recover both streams together to keep them in sync.
-// Re-primes playback to avoid immediate re-underrun.
+// Fatal error handling
 // ---------------------------------------------------------------------------
 
-bool AlsaAudioEngine::recoverBoth()
+uint64_t AlsaAudioEngine::nowNs()
 {
-    // Drop both streams unconditionally -- safe from any PCM state,
-    // forces both handles back to SETUP.
-    snd_pcm_drop(captureHandle_);
-    snd_pcm_drop(playbackHandle_);
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
+           static_cast<uint64_t>(ts.tv_nsec);
+}
 
-    // Prepare both independently (streams are always on separate devices).
+void AlsaAudioEngine::fail(const std::string& message)
+{
+    // Not RT-safe (allocates), but only ever runs on the way out of the loop.
+    errorMsg_ = message;
+    failed_   = true;
+    running_.store(false, std::memory_order_release);
+}
+
+// ---------------------------------------------------------------------------
+// recoverCapture()
+//
+// Capture runs through snd-usb-audio, which does not share the RP1 DesignWare
+// DMA path, so preparing it is safe. The playback stream is deliberately left
+// alone: it free-runs and emits kernel-supplied silence until capture resumes.
+// ---------------------------------------------------------------------------
+
+bool AlsaAudioEngine::recoverCapture()
+{
     int err = snd_pcm_prepare(captureHandle_);
+
+    if (err == -EBADFD) {
+        // Stream is not in a preparable state; drop it back to SETUP first.
+        snd_pcm_drop(captureHandle_);
+        err = snd_pcm_prepare(captureHandle_);
+    }
+
     if (err < 0) {
-        std::fprintf(stderr, "Capture prepare failed: %s\n", snd_strerror(err));
-        errorMsg_ = std::string("Capture prepare failed: ") + snd_strerror(err);
+        fail(std::string("Capture prepare failed: ") + snd_strerror(err));
         return false;
     }
 
-    err = snd_pcm_prepare(playbackHandle_);
-    if (err < 0) {
-        std::fprintf(stderr, "Playback prepare failed: %s\n", snd_strerror(err));
-        errorMsg_ = std::string("Playback prepare failed: ") + snd_strerror(err);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// resumeStream()
+// ---------------------------------------------------------------------------
+
+bool AlsaAudioEngine::resumeStream(snd_pcm_t* handle, bool isCapture)
+{
+    // snd_pcm_resume() returns -EAGAIN while the driver is still suspended.
+    // Bound the retries so a stuck device cannot spin the audio thread.
+    int err = -EAGAIN;
+    for (int attempt = 0; attempt < 100 && err == -EAGAIN; ++attempt) {
+        err = snd_pcm_resume(handle);
+        if (err == -EAGAIN) {
+            struct timespec ts{ 0, 10 * 1000 * 1000 }; // 10 ms
+            nanosleep(&ts, nullptr);
+        }
+    }
+
+    if (err == 0)
+        return true;
+
+    if (isCapture)
+        return recoverCapture();
+
+    // Preparing a suspended playback stream would restart the I2S DMA.
+    fail(std::string("Playback suspended and could not be resumed: ") +
+         snd_strerror(err) +
+         " (not prepared -- restarting I2S DMA is unsafe on this kernel)");
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// servicePlaybackFill()
+//
+// With stop_threshold at the boundary the stream never stops, so an underrun
+// shows up as the hardware pointer overtaking the application pointer:
+// avail rises to or past the buffer size. Writing at that point would queue
+// audio into already-played space, where it is discarded. snd_pcm_forward()
+// skips the application pointer to the target fill instead. It only advances
+// appl_ptr -- no trigger, no DMA interaction.
+// ---------------------------------------------------------------------------
+
+bool AlsaAudioEngine::servicePlaybackFill(uint64_t nowNsValue)
+{
+    const snd_pcm_sframes_t avail = snd_pcm_avail_update(playbackHandle_);
+
+    if (avail < 0) {
+        const int err = static_cast<int>(avail);
+
+        if (err == -EINTR || err == -EAGAIN) {
+            stats_.countInterrupted();
+            return true;
+        }
+
+        if (err == -ESTRPIPE) {
+            stats_.countSuspend();
+            stats_.pushEvent(nowNsValue, EngineEventKind::Suspended, err);
+            return resumeStream(playbackHandle_, false);
+        }
+
+        stats_.pushEvent(nowNsValue, EngineEventKind::PlaybackError, err);
+        fail(std::string("Playback avail_update failed: ") + snd_strerror(err) +
+             " (not recovered -- restarting I2S DMA is unsafe on this kernel)");
         return false;
     }
 
-    primePlayback();
+    // Occupancy is what the DAC still has left to play.
+    const long fill = static_cast<long>(playbackBuffer_) - static_cast<long>(avail);
+    stats_.recordPlaybackFill(fill);
+
+    if (static_cast<unsigned long>(avail) < playbackBuffer_)
+        return true;   // healthy: the buffer still holds unplayed audio
+
+    // Starved. Re-seat the application pointer one target fill behind the
+    // hardware pointer so the next write lands in space the DAC has not
+    // reached yet. open() clamps the target below the buffer size, and this
+    // point is only reached when avail >= buffer, so the difference is
+    // positive and the unsigned subtraction cannot wrap.
+    assert(static_cast<unsigned long>(avail) > playbackTargetFill_);
+    const snd_pcm_uframes_t skip =
+        static_cast<snd_pcm_uframes_t>(avail) -
+        static_cast<snd_pcm_uframes_t>(playbackTargetFill_);
+
+    stats_.countPlaybackStarved();
+    stats_.pushEvent(nowNsValue, EngineEventKind::PlaybackStarved, 0,
+                     static_cast<long>(skip));
+
+    if (xrunPolicy_ == XrunPolicy::FailFast) {
+        fail("Playback starvation with --xrun-policy=fail-fast");
+        return false;
+    }
+
+    if (skip > 0) {
+        const snd_pcm_sframes_t moved = snd_pcm_forward(playbackHandle_, skip);
+        if (moved < 0) {
+            stats_.pushEvent(nowNsValue, EngineEventKind::PlaybackError,
+                             static_cast<int>(moved));
+            fail(std::string("Playback forward failed: ") +
+                 snd_strerror(static_cast<int>(moved)) +
+                 " (not recovered -- restarting I2S DMA is unsafe on this kernel)");
+            return false;
+        }
+        stats_.countForward();
+    }
+
     return true;
 }
 
 void AlsaAudioEngine::primePlayback()
 {
-    // Write `periods` blocks of silence to fill the playback buffer
-    // before capture starts, so the output never starves on first block.
-    for (unsigned int p = 0; p < config_.periods; ++p) {
-        snd_pcm_writei(playbackHandle_, silenceRaw_.data(),
-                       static_cast<snd_pcm_uframes_t>(actualFrames_));
+    // Fill the playback buffer with silence before capture starts, so the
+    // output never starves on the first block. Sized from the buffer the
+    // device actually granted rather than the requested period count.
+    const unsigned int blocks = playbackPeriod_ > 0
+        ? static_cast<unsigned int>(playbackBuffer_ / playbackPeriod_)
+        : 0;
+
+    for (unsigned int p = 0; p < blocks; ++p) {
+        const snd_pcm_sframes_t n =
+            snd_pcm_writei(playbackHandle_, silenceRaw_.data(),
+                           static_cast<snd_pcm_uframes_t>(playbackPeriod_));
+        if (n < 0) {
+            std::fprintf(stderr, "Warning: playback priming write failed: %s\n",
+                         snd_strerror(static_cast<int>(n)));
+            break;
+        }
     }
 }
 
@@ -391,6 +706,18 @@ void AlsaAudioEngine::deinterleaveCapture(const void* raw, float* mono,
     }
 }
 
+namespace {
+
+/** Clamp to the valid PCM range. Out-of-range input wraps on integer casts. */
+inline float clipSample(float s)
+{
+    if (s >  1.f) return  1.f;
+    if (s < -1.f) return -1.f;
+    return s;
+}
+
+} // namespace
+
 void AlsaAudioEngine::interleavePlayback(const float* mono, void* raw,
                                           int frames, int totalChannels,
                                           int channelMask)
@@ -411,16 +738,8 @@ void AlsaAudioEngine::interleavePlayback(const float* mono, void* raw,
                     if (!(channelMask & (1 << c)))
                         continue;
 
-                    float sample = mono[i];
-
-                    // Clip to valid PCM range.
-                    if (sample > 1.f)
-                        sample = 1.f;
-                    else if (sample < -1.f)
-                        sample = -1.f;
-
                     const int32_t value =
-                        static_cast<int32_t>(sample * kScale);
+                        static_cast<int32_t>(clipSample(mono[i]) * kScale);
 
                     const std::size_t sampleIndex =
                         static_cast<std::size_t>(i) * totalChannels + c;
@@ -443,7 +762,7 @@ void AlsaAudioEngine::interleavePlayback(const float* mono, void* raw,
                 for (int c = 0; c < totalChannels; ++c)
                     if (channelMask & (1 << c))
                         dst[i * totalChannels + c] =
-                            static_cast<int16_t>(mono[i] * kScale);
+                            static_cast<int16_t>(clipSample(mono[i]) * kScale);
             break;
         }
         case SampleFormat::Int32: {
@@ -455,7 +774,7 @@ void AlsaAudioEngine::interleavePlayback(const float* mono, void* raw,
                 for (int c = 0; c < totalChannels; ++c)
                     if (channelMask & (1 << c))
                         dst[i * totalChannels + c] =
-                            static_cast<int32_t>(mono[i] * kScale);
+                            static_cast<int32_t>(clipSample(mono[i]) * kScale);
             break;
         }
         case SampleFormat::Float32: {

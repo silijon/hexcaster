@@ -18,6 +18,17 @@ target_link_libraries(hexcaster_input_gain_tests
   PRIVATE hexcaster_params NeuralAudio)
 add_test(NAME input_gain_calibration COMMAND hexcaster_input_gain_tests)
 
+# Header-only realtime observation helpers from the standalone host.
+# No ALSA dependency, so these run on any development machine. DriftMonitor
+# owns a thread, so Threads is needed even though the tests never start it.
+find_package(Threads REQUIRED)
+
+add_executable(hexcaster_engine_stats_tests test_engine_stats.cpp)
+target_include_directories(hexcaster_engine_stats_tests
+  PRIVATE ${CMAKE_SOURCE_DIR}/hosts/standalone)
+target_link_libraries(hexcaster_engine_stats_tests PRIVATE Threads::Threads)
+add_test(NAME engine_stats COMMAND hexcaster_engine_stats_tests)
+
 add_executable(hexcaster_nam_a2_tests test_nam_a2.cpp)
 target_link_libraries(hexcaster_nam_a2_tests PRIVATE hexcaster_components)
 

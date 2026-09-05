@@ -54,6 +54,15 @@ struct MeterData {
     float inputLevelDb  = -60.f;
     float outputLevelDb = -60.f;
 
+    // --- Audio engine health (see docs/PI5_I2S_DMA_FAILURE.md) ---
+    // Starvations count playback underruns absorbed by the free-running
+    // stream; captureXruns count USB capture overruns. Both are expected to
+    // stay at zero in a healthy run.
+    unsigned long long playbackStarvations = 0;
+    unsigned long long captureXruns        = 0;
+    long               playbackFillFrames  = 0;   // current occupancy
+    float              peakCycleMs         = 0.f; // worst read+DSP+write cycle
+
     // Set once at startup, never changes during a session
     std::string modelName;
 };

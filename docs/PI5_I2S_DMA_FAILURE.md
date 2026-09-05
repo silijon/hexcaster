@@ -1,7 +1,59 @@
 # Raspberry Pi 5 I2S DMA failure at low ALSA buffer sizes
 
-Status: investigation paused while performance work is deferred  
+Status: kernel-protection mitigation implemented; drift measurement pending
+hardware soak  
 Last updated: 2026-09-05
+
+## Mitigation implemented (branch `pi5-i2s-dma-mitigation`)
+
+The playback stream is now opened free-running, so an xrun can no longer reach
+the failing DMA restart path:
+
+- `stop_threshold` is set to the ALSA boundary on the playback handle, so the
+  kernel never issues `trigger(STOP)` on underrun and `snd_pcm_writei()` never
+  returns `-EPIPE`. `silence_threshold`/`silence_size` make the kernel
+  silence-fill played-out ring space, so a starved stream emits silence rather
+  than replaying stale audio. Failure to apply either setting is fatal at open
+  time rather than silently degrading.
+- Starvation is detected in software with `snd_pcm_avail_update()` and
+  corrected with `snd_pcm_forward()`, which only advances the application
+  pointer and never touches the DMA engine.
+- `recoverBoth()` is gone. Capture overruns are recovered with
+  `snd_pcm_prepare()` on the capture handle alone; the playback stream is never
+  dropped, prepared or restarted after it starts. The only remaining STOP is
+  the final one in `close()`. Any playback error that would require a restart
+  is treated as fatal instead.
+- ALSA error codes are now discriminated (`-EINTR`/`-EAGAIN` retry,
+  `-ESTRPIPE` resumes, `-EPIPE` recovers capture only) rather than all funneling
+  into the same recovery path.
+- `--xrun-policy freewheel|fail-fast` selects between self-healing operation
+  and stopping at the first xrun for diagnosis. Both are kernel-safe.
+- `EngineStats` publishes xrun/starvation/forward counters, cycle timing and
+  playback occupancy through relaxed atomics, plus a lock-free event ring
+  drained off the audio thread. All `fprintf` calls are gone from the audio
+  loop. A `playbackRestarts` counter exists purely to assert the unsafe path is
+  never taken.
+- `DriftMonitor` samples occupancy at 1 Hz and reports the capture-versus-
+  playback clock offset in ppm every 30 s, plus a run summary at exit.
+
+Also fixed en route: capture and playback rate/period are tracked per handle
+and a mismatch now fails `open()` (a single shared field previously let the
+playback values silently overwrite the capture ones); the S16/S32/Float
+playback conversions clip instead of wrapping on out-of-range input (S16 is the
+live HiFiBerry path); playback priming is sized from the granted buffer and
+checks its writes; and `mlockall()` is called now that the unit already grants
+`LimitMEMLOCK=infinity`.
+
+Config: the service unit ships `Restart=no` and a 256-frame default buffer
+while this is under investigation.
+
+**Not yet done:** clock-domain decoupling (capture/playback thread split with
+an SPSC ring and an adaptive resampler) is deliberately deferred until the
+measured ppm figure says whether the first xrun is clock drift or a scheduling
+miss. See "Recommended investigation sequence" below.
+
+**Not yet verified on hardware.** The changes compile against the ALSA API but
+have not been run on the Pi 5. The soak gates below are still outstanding.
 
 ## Summary
 
@@ -125,12 +177,13 @@ should only be made after identifying and testing a version known not to
 contain the fault, with matching kernel image, modules, device trees, and
 initramfs.
 
-## Relevant current HexCaster behavior
+## HexCaster behavior before the mitigation
 
-The master-branch ALSA implementation is in
-`hosts/standalone/alsa_audio_engine.cpp`.
+This section describes the master-branch implementation in
+`hosts/standalone/alsa_audio_engine.cpp` that produced the failure. See
+"Mitigation implemented" above for what replaced it.
 
-The important behavior is:
+The important behavior was:
 
 - `AlsaAudioEngine::openHandle()` opens blocking ALSA capture and playback
   handles and configures a start threshold and availability minimum of one
@@ -148,14 +201,16 @@ The important behavior is:
 - `AlsaAudioEngine::close()` drops and closes both handles.
 
 The installed service template is
-`hosts/standalone/deployment/hexcaster.service.in`. It currently specifies
-`Restart=on-failure`. Automatic process restart is unsafe during this
-investigation because repeated I2S STOP/START cycles can exercise the affected
-kernel path after an xrun.
+`hosts/standalone/deployment/hexcaster.service.in`. It specified
+`Restart=on-failure`; it now ships `Restart=no`. Automatic process restart is
+unsafe during this investigation because repeated I2S STOP/START cycles can
+exercise the affected kernel path after an xrun.
 
 ## Failure chain
 
-The evidence currently supports this sequence:
+This is the sequence the mitigation breaks: with the playback stream
+free-running, the first step no longer produces `-EPIPE` and the recovery box
+below is never entered.
 
 ```text
 128-frame operation
@@ -278,29 +333,54 @@ kernel/driver state corruption rather than a leaked HexCaster file descriptor.
 No performance optimization work should be resumed until the system has a
 safe failure mode and the initial xrun is characterized.
 
-1. **Add a diagnostic fail-fast xrun policy.** On the first capture or playback
-   xrun, record fixed-size realtime-safe diagnostics and leave the audio loop
-   without calling `recoverBoth()`. Do not automatically restart the service.
-   This is intended to protect the kernel while gathering evidence, not to be
-   the final live-audio policy.
-2. **Collect processing metrics at 256 frames.** Measure DSP callback mean,
-   p95, p99, maximum, deadline misses, CPU use, thermals, and xruns over a
-   sustained run.
-3. **Soak 256 frames.** Run long enough to determine whether 256 frames prevents
-   the first xrun or merely delays it.
-4. **Test 128 frames only with fail-fast enabled.** Capture elapsed time to the
-   first xrun, which side failed, processing-time distribution, and ALSA status
-   immediately before failure. Reboot if the kernel emits any DMA warning.
-5. **Measure clock drift.** Track capture and playback hardware/application
-   pointers or buffer occupancy over time without logging from the realtime
-   callback. Determine whether playback fill moves steadily toward underrun.
-6. **Design clock-domain handling.** If drift is confirmed, decouple capture
-   and playback with fixed-capacity realtime-safe buffering and adaptive
-   sample-rate conversion. The playback stream should remain continuously open
-   and should not require routine DMA STOP/START recovery.
-7. **Track the kernel issue.** Test a new kernel only when there is evidence of
-   a relevant fix. Retain a known-bootable kernel and matching modules as a
-   rollback option.
+1. ~~**Add a diagnostic fail-fast xrun policy.**~~ Done, as
+   `--xrun-policy fail-fast`. The default `freewheel` policy goes further: the
+   free-running playback stream makes the kernel path unreachable rather than
+   merely avoiding it, so audio can keep running while evidence is collected.
+   Both policies leave `recoverBoth()` unavailable -- it no longer exists.
+2. **Collect processing metrics at 256 frames.** Partly served: `EngineStats`
+   reports peak cycle time per 30 s window and the counters. Mean/p95/p99 and
+   thermals are not yet recorded.
+3. **Soak 256 frames.** Outstanding. Run long enough to determine whether 256
+   frames prevents the first xrun or merely delays it.
+4. **Test 128 frames.** Outstanding, and now safe to run with the default
+   freewheel policy. Use `fail-fast` when the goal is to freeze state at the
+   first xrun instead of continuing.
+5. **Measure clock drift.** Instrumented via `DriftMonitor`; the ppm figure
+   still needs to be collected on hardware.
+6. **Design clock-domain handling.** Deferred pending step 5. Planned shape:
+   split capture and playback onto separate threads across an SPSC ring, with a
+   hand-rolled cubic interpolator whose ratio is servoed from ring fill error.
+   The playback stream stays continuously open, which the mitigation already
+   guarantees.
+7. **Track the kernel issue.** Both upstream issues (#7320, #7322) are open with
+   no maintainer response and no fix as of 2026-09-05. Worth adding this
+   configuration's data point and the faster repro. Test a new kernel only when
+   there is evidence of a relevant fix, retaining a known-bootable kernel and
+   matching modules as a rollback option.
+
+### Soak procedure
+
+Run from a console, not the service, so `Restart=no` cannot be bypassed:
+
+```sh
+sudo dmesg -C
+hexcaster --model <model.nam> \
+  --input-device hw:CARD=i2,DEV=0 \
+  --output-device hw:CARD=sndrpihifiberry,DEV=0 \
+  --buffer 128 --xrun-policy freewheel 2>&1 | tee soak-128.log
+```
+
+Watch for `[drift]` lines. After the run:
+
+```sh
+grep -E 'summary|starved' soak-128.log
+sudo dmesg | grep -E 'dma2chan2|IRQ with no descriptors|non-idle|deaddead|Oops'
+```
+
+The dmesg grep must be empty and the summary must report
+`playback DMA restarts=0`. A non-zero restart count means the unsafe path was
+entered and the result is invalid regardless of audio behavior.
 
 ## Success criteria
 
