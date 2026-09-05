@@ -361,7 +361,27 @@ safe failure mode and the initial xrun is characterized.
 
 ### Soak procedure
 
-Run from a console, not the service, so `Restart=no` cannot be bypassed:
+Use `hosts/standalone/deployment/soak.sh`, which runs the daemon in the
+foreground (never under systemd, so `Restart=` cannot resurrect it after a
+fault), captures the drift log, and checks the kernel afterwards:
+
+```sh
+sudo systemctl stop hexcaster
+./soak.sh --model /var/lib/hexcaster/models/default.nam --buffer 256 --minutes 120
+./soak.sh --model /var/lib/hexcaster/models/default.nam --buffer 128 --minutes 120
+```
+
+It refuses to start if the kernel log already contains DMA faults (the DMA
+state is corrupt until a reboot, so any result would be meaningless) or if the
+service is still running. It exits non-zero if the kernel faults or if
+`playback DMA restarts` is anything but zero; a non-zero restart count means
+the unsafe path was entered and the run is invalid regardless of how the audio
+sounded.
+
+Play through the rig during the run: silence exercises the DSP but not the
+noise gate or the thermals.
+
+The equivalent by hand, if the script is not available:
 
 ```sh
 sudo dmesg -C
@@ -369,18 +389,10 @@ hexcaster --model <model.nam> \
   --input-device hw:CARD=i2,DEV=0 \
   --output-device hw:CARD=sndrpihifiberry,DEV=0 \
   --buffer 128 --xrun-policy freewheel 2>&1 | tee soak-128.log
-```
 
-Watch for `[drift]` lines. After the run:
-
-```sh
 grep -E 'summary|starved' soak-128.log
 sudo dmesg | grep -E 'dma2chan2|IRQ with no descriptors|non-idle|deaddead|Oops'
 ```
-
-The dmesg grep must be empty and the summary must report
-`playback DMA restarts=0`. A non-zero restart count means the unsafe path was
-entered and the result is invalid regardless of audio behavior.
 
 ## Success criteria
 
