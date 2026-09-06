@@ -58,15 +58,15 @@ The mitigation holds, and the cause of the first xrun is now measured.
 
 Two runs on the Pi 5, both `freewheel`, playing through the rig:
 
-| | 256 frames | 128 frames |
-|---|---|---|
-| Duration | ~18 min | ~6 min |
-| Playback starvations | 3 | 5 |
-| Interval between starvations | 104.7 s, 105.5 s | 52.8 s, 52.8 s, 52.8 s, 52.6 s |
-| Capture xruns | 0 | 0 |
-| Peak cycle | 6.0-6.5 ms | 3.0-4.1 ms |
-| Kernel DMA faults | none | none |
-| Playback DMA restarts | 0 | 0 |
+| | 256 frames | 128 frames | 64 frames |
+|---|---|---|---|
+| Period budget | 5.33 ms | 2.67 ms | 1.33 ms |
+| Playback starvations | 3 | 5 | 8 |
+| Starvation interval | ~105 s | ~52.4 s | ~26.0 s |
+| Capture xruns | 0 | 0 | 0 |
+| Peak cycle | 6.0-6.5 ms | 3.0-4.4 ms | 2.03-2.49 ms |
+| Kernel DMA faults | none | none | none |
+| Playback DMA restarts | 0 | 0 | 0 |
 
 Audio was clean to the listener in both runs; the starvations were not audible
 as dropouts.
@@ -86,8 +86,23 @@ interval drains one buffer's headroom:
 256 frames: 256 frames / 105.1 s = 2.436 frames/s -> 50.8 ppm
 ```
 
-**Measured drift: approximately 50.6 ppm**, playback consuming faster than
-capture supplies. Two independent buffer sizes agree to within 0.5 %.
+**Measured drift: approximately 51 ppm**, playback consuming faster than
+capture supplies. A later run added a 64-frame data point, giving three buffer
+sizes across a fourfold range:
+
+| Buffer | Headroom | Interval | Frames/s | ppm |
+|---|---|---|---|---|
+| 64 | 64 | 26.02 s | 2.460 | 51.2 |
+| 128 | 128 | 52.38 s | 2.443 | 50.9 |
+| 256 | 256 | 105.1 s | 2.436 | 50.8 |
+
+All three agree within 1 %, and the interval halves exactly as the buffer
+halves. The figure is a property of the hardware, not of the buffer size.
+
+The 64-frame run is also the strongest evidence that scheduling is not the
+cause: peak cycle time was 2.03 ms against a 1.33 ms period budget, yet capture
+still never overran and the starvation interval stayed as regular as at larger
+buffers.
 
 Headroom is not the constraint: peak cycle time was 3.0 ms against a 2.67 ms
 period budget at 128 frames, and the excess is the blocking read rather than
@@ -106,18 +121,30 @@ interval between starvations.
   device is off nominal before assuming the figure is fixed; it may vary with
   temperature or between iRig units.
 
-### Estimator defect found by this run
+### Estimator rewritten after these runs
 
-The drift monitor reported `(pending)` for the entire 128-frame run instead of
-the figure derived above. Its fit window is 120 s, but starvations arrived
-every 52.8 s, so every window contained a pointer resync and the
-reject-any-resync guard suppressed every estimate. The guard was correct in
-isolation and useless in practice: it went silent exactly when the drift was
-large enough to matter. It now fits the longest run of samples between resyncs
-instead, and `testDriftReportsUnderFrequentResyncs` covers this case.
+The first version fitted a least-squares line to playback occupancy. It
+reported `(pending)` for an entire run, because its 120 s window always
+contained a pointer resync and it refused to fit across one. Fitting the
+longest clean run between resyncs fixed the silence but not the accuracy: the
+second attempt reported -0.00, -54.64, -34.61, -11.39 and -77.03 ppm within
+single runs whose true drift was a steady -51 ppm.
 
-The ppm figures above were derived by hand from the starvation periodicity in
-the logs, which is independent of that defect.
+The signal was the problem, not the fit. Occupancy is sampled at an arbitrary
+point in the read/write cycle, so it reads as a quantized near-constant -- the
+logs show only `fill=64`, `fill=128`, `fill=244` and `fill=256` across a whole
+run. A line through that is noise.
+
+The estimator now measures the interval between resyncs instead. Each
+starvation arrives after the drift has consumed exactly one buffer of headroom,
+so headroom divided by interval is the rate difference directly, and it is
+integrated over a whole buffer rather than sampled. It takes the median across
+intervals so the truncated first interval (the run rarely begins at a resync)
+does not skew the result.
+
+Replaying the two logs through the new estimator gives -51.3 ppm (64 frames)
+and -51.1 ppm (128 frames), matching the hand calculation. The unit tests
+replay these same measured intervals.
 
 ## Summary
 

@@ -20,11 +20,17 @@ namespace hexcaster {
  * so that difference shows up as a steady drift in playback buffer occupancy
  * until the buffer runs dry.
  *
- * This samples the occupancy the audio thread publishes and fits a line to it.
- * The slope in frames per second, divided by the sample rate, is the offset in
- * ppm. A monotonic slope means clock drift; a flat trend punctuated by sudden
- * drops means scheduling misses instead. Answering that question is the point
- * of the exercise -- see docs/PI5_I2S_DMA_FAILURE.md.
+ * The offset is measured from how often the buffer starves. Each starvation
+ * arrives after the drift has eaten one buffer's worth of headroom, so the
+ * headroom divided by the interval between starvations is the rate difference
+ * directly. Regular intervals mean clock drift; irregular ones mean scheduling
+ * misses. Answering that question is the point of the exercise -- see
+ * docs/PI5_I2S_DMA_FAILURE.md.
+ *
+ * Occupancy is deliberately not fitted. It is sampled at an arbitrary point in
+ * the read/write cycle, so it reads as a quantized near-constant and its slope
+ * is noise; the first hardware runs produced estimates scattered from 0 to
+ * -77 ppm that way, against a true value near -51 ppm.
  *
  * Runs on its own thread at a low rate. Never touches the audio thread beyond
  * relaxed atomic loads, and does all logging itself so the audio path stays
@@ -32,9 +38,6 @@ namespace hexcaster {
  */
 class DriftMonitor {
 public:
-    /** Samples retained for the fit. At 1 Hz this is a 120-second window. */
-    static constexpr unsigned kWindow = 120;
-
     DriftMonitor(EngineStats& stats, unsigned int sampleRate)
         : stats_(stats), sampleRate_(sampleRate ? sampleRate : 48000) {}
 
@@ -61,27 +64,67 @@ public:
     }
 
 protected:
-    struct Sample {
-        double   seconds = 0.0;
-        double   fill    = 0.0;
-        uint64_t forwards = 0;
-    };
-
-    /** Append one occupancy observation to the fit window. */
-    void pushSample(double seconds, double fill, uint64_t forwards)
+    /**
+     * Record a pointer resync: `skipped` frames were dropped to re-seat the
+     * application pointer after the buffer ran dry, at `seconds`.
+     */
+    void pushResync(double seconds, double skipped)
     {
-        push(Sample{ seconds, fill, forwards });
+        if (haveLastResync_) {
+            const double interval = seconds - lastResyncSeconds_;
+            if (interval > 0.0) {
+                // Each interval drains one buffer's worth of headroom, so the
+                // headroom divided by the time to lose it is the rate at which
+                // playback outruns capture.
+                const double framesPerSecond = lastResyncSkipped_ / interval;
+                if (resyncCount_ < kResyncWindow) {
+                    rates_[resyncCount_++] = framesPerSecond;
+                } else {
+                    for (unsigned i = 1; i < kResyncWindow; ++i)
+                        rates_[i - 1] = rates_[i];
+                    rates_[kResyncWindow - 1] = framesPerSecond;
+                }
+            }
+        }
+
+        lastResyncSeconds_ = seconds;
+        lastResyncSkipped_ = skipped;
+        haveLastResync_    = true;
     }
 
     /**
-     * Current drift estimate in ppm, or false when the window cannot support
-     * one (too few samples, or a pointer resync inside it).
+     * Current drift estimate in ppm, or false when there is not yet enough
+     * evidence for one.
+     *
+     * The estimate comes from how often the buffer starves, not from a slope
+     * through occupancy. Occupancy is sampled at an arbitrary point in the
+     * read/write cycle, so it reads as a quantized near-constant (one period,
+     * jumping to a full buffer around a resync) and carries almost no usable
+     * slope. The interval between resyncs, by contrast, is the drift integrated
+     * over a whole buffer of headroom, and measures it directly.
+     *
+     * A negative figure means playback consumes faster than capture supplies.
      */
     bool estimatePpm(double& ppm) const
     {
-        double framesPerSecond = 0.0;
-        if (!slope(framesPerSecond)) return false;
-        ppm = framesPerSecond / static_cast<double>(sampleRate_) * 1e6;
+        if (resyncCount_ < kMinResyncs) return false;
+
+        // Median rather than mean: the first interval after startup is
+        // truncated by however far into it the run began.
+        double sorted[kResyncWindow];
+        for (unsigned i = 0; i < resyncCount_; ++i) sorted[i] = rates_[i];
+        for (unsigned i = 1; i < resyncCount_; ++i) {
+            const double key = sorted[i];
+            unsigned j = i;
+            while (j > 0 && sorted[j - 1] > key) { sorted[j] = sorted[j - 1]; --j; }
+            sorted[j] = key;
+        }
+
+        const double median = (resyncCount_ % 2 == 1)
+            ? sorted[resyncCount_ / 2]
+            : 0.5 * (sorted[resyncCount_ / 2 - 1] + sorted[resyncCount_ / 2]);
+
+        ppm = -median / static_cast<double>(sampleRate_) * 1e6;
         return true;
     }
 
@@ -97,29 +140,15 @@ private:
             if (!running_.load(std::memory_order_acquire)) break;
 
             const uint64_t t = nowNs();
-            push(Sample{
-                static_cast<double>(t - startNs) / 1e9,
-                static_cast<double>(stats_.lastPlaybackFill()),
-                stats_.forwards()
-            });
 
+            // Draining the ring is what advances the drift estimate: resync
+            // events carry the timing it is built from.
             drainEvents();
 
             if (t >= nextReportNs) {
                 report();
                 nextReportNs = t + kReportIntervalNs;
             }
-        }
-    }
-
-    void push(const Sample& s)
-    {
-        if (count_ < kWindow) {
-            samples_[count_++] = s;
-        } else {
-            for (unsigned i = 1; i < kWindow; ++i)
-                samples_[i - 1] = samples_[i];
-            samples_[kWindow - 1] = s;
         }
     }
 
@@ -139,57 +168,20 @@ private:
             if (n == 0) break;
 
             for (unsigned i = 0; i < n; ++i) {
+                const double seconds =
+                    static_cast<double>(buf[i].timestampNs) / 1e9;
+
                 std::fprintf(stderr, "[drift] t=%.3fs %s err=%d detail=%ld\n",
-                             static_cast<double>(buf[i].timestampNs) / 1e9,
-                             EngineStats::eventName(buf[i].kind),
+                             seconds, EngineStats::eventName(buf[i].kind),
                              buf[i].err, buf[i].detail);
+
+                // Resync spacing is what the drift estimate is built from.
+                if (buf[i].kind == EngineEventKind::PlaybackStarved) {
+                    pushResync(seconds, static_cast<double>(buf[i].detail));
+                }
             }
             if (n < 32) break;
         }
-    }
-
-    /**
-     * Least-squares slope of fill over the window, in frames per second.
-     *
-     * A resync is a step discontinuity in occupancy, so fitting across one
-     * would measure the correction rather than the clock difference. Rather
-     * than discard any window containing one, this fits the longest run of
-     * samples between resyncs. That matters because a large drift starves the
-     * buffer more often than the window is long: refusing to fit across a
-     * resync would then never produce an estimate at exactly the times the
-     * drift is worth reporting.
-     */
-    bool slope(double& framesPerSecond) const
-    {
-        if (count_ < kMinSamples) return false;
-
-        // Find the longest span sharing a single forward count. The counter is
-        // monotonic, so equal endpoints imply no resync anywhere between them.
-        unsigned bestBegin = 0, bestLen = 0;
-        unsigned runBegin  = 0;
-        for (unsigned i = 1; i <= count_; ++i) {
-            if (i == count_ || samples_[i].forwards != samples_[runBegin].forwards) {
-                const unsigned len = i - runBegin;
-                if (len > bestLen) { bestLen = len; bestBegin = runBegin; }
-                runBegin = i;
-            }
-        }
-
-        if (bestLen < kMinSamples) return false;
-
-        double sumX = 0, sumY = 0, sumXX = 0, sumXY = 0;
-        for (unsigned i = bestBegin; i < bestBegin + bestLen; ++i) {
-            const double x = samples_[i].seconds;
-            const double y = samples_[i].fill;
-            sumX += x; sumY += y; sumXX += x * x; sumXY += x * y;
-        }
-
-        const double n     = static_cast<double>(bestLen);
-        const double denom = n * sumXX - sumX * sumX;
-        if (denom == 0.0) return false;
-
-        framesPerSecond = (n * sumXY - sumX * sumY) / denom;
-        return true;
     }
 
     void report()
@@ -264,12 +256,20 @@ private:
 
     static constexpr unsigned kSampleIntervalMs = 1000;
     static constexpr uint64_t kReportIntervalNs = 30ull * 1000000000ull;
-    static constexpr unsigned kMinSamples       = 20;
+
+    // Resync intervals retained for the drift estimate, and the minimum needed
+    // before reporting one. Two intervals require three resyncs.
+    static constexpr unsigned kResyncWindow = 16;
+    static constexpr unsigned kMinResyncs   = 2;
+
+    double   rates_[kResyncWindow]{};
+    unsigned resyncCount_       = 0;
+    double   lastResyncSeconds_ = 0.0;
+    double   lastResyncSkipped_ = 0.0;
+    bool     haveLastResync_    = false;
 
     EngineStats&      stats_;
     unsigned int      sampleRate_;
-    Sample            samples_[kWindow]{};
-    unsigned          count_    = 0;
     double            lastPpm_  = 0.0;
     bool              havePpm_  = false;
     std::atomic<bool> running_{ false };

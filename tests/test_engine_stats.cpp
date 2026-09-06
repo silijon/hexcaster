@@ -183,110 +183,95 @@ void testEventNames()
 
 // --- Drift estimation -----------------------------------------------------
 
-// The slope fit is private to DriftMonitor, so exercise it the way the
-// monitor does: feed samples and read back the reported ppm.
-class SlopeProbe final : public hexcaster::DriftMonitor {
+// The estimator is private to DriftMonitor, so exercise it the way the monitor
+// does: feed resync events and read back the reported ppm.
+class DriftProbe final : public hexcaster::DriftMonitor {
 public:
-    SlopeProbe(EngineStats& stats, unsigned int rate)
+    DriftProbe(EngineStats& stats, unsigned int rate)
         : hexcaster::DriftMonitor(stats, rate) {}
 
-    using hexcaster::DriftMonitor::pushSample;
+    using hexcaster::DriftMonitor::pushResync;
     using hexcaster::DriftMonitor::estimatePpm;
 };
 
-void testDriftNeedsEnoughSamples()
+void testDriftNeedsTwoIntervals()
 {
     EngineStats stats;
-    SlopeProbe  probe(stats, 48000);
+    DriftProbe  probe(stats, 48000);
     double      ppm = 0.0;
 
-    check(!probe.estimatePpm(ppm), "no estimate without samples");
+    check(!probe.estimatePpm(ppm), "no estimate before any resync");
 
-    // A handful of samples is not enough to trust a slope.
-    for (int i = 0; i < 5; ++i)
-        probe.pushSample(static_cast<double>(i), 128.0, 0);
+    probe.pushResync(100.0, 128.0);
+    check(!probe.estimatePpm(ppm), "one resync gives no interval");
 
-    check(!probe.estimatePpm(ppm), "no estimate below the sample floor");
+    probe.pushResync(152.8, 128.0);
+    check(!probe.estimatePpm(ppm), "one interval is not yet enough");
+
+    probe.pushResync(205.6, 128.0);
+    check(probe.estimatePpm(ppm), "two intervals support an estimate");
 }
 
-void testDriftMeasuresSlope()
+// The measured hardware behaviour: 128 frames of headroom lost every 52.8 s is
+// 2.42 frames/s, which is -50.5 ppm. Playback outruns capture, so the sign is
+// negative. See docs/PI5_I2S_DMA_FAILURE.md.
+void testDriftFrom128FrameRun()
 {
     EngineStats stats;
-    SlopeProbe  probe(stats, 48000);
+    DriftProbe  probe(stats, 48000);
 
-    // Playback occupancy falling by 0.48 frames/s at 48 kHz is -10 ppm:
-    // the DAC is consuming faster than capture supplies.
-    for (int i = 0; i < 60; ++i) {
-        const double t = static_cast<double>(i);
-        probe.pushSample(t, 256.0 - 0.48 * t, 0);
+    double t = 4130.758;
+    probe.pushResync(t, 144.0);
+    for (const double interval : { 52.89, 52.22, 52.28, 52.15 }) {
+        t += interval;
+        probe.pushResync(t, 128.0);
     }
 
     double ppm = 0.0;
-    check(probe.estimatePpm(ppm), "estimates a slope from a full window");
-    checkNear(ppm, -10.0, 0.01, "negative drift when playback outruns capture");
+    check(probe.estimatePpm(ppm), "estimates from the 128-frame run");
+    checkNear(ppm, -50.5, 1.0, "recovers roughly -50 ppm at 128 frames");
 }
 
-void testDriftIgnoresResyncDiscontinuity()
+// The same clocks at 64 frames: half the headroom, so half the interval. The
+// ppm figure must come out the same, which is what makes it a property of the
+// hardware rather than of the buffer size.
+void testDriftIsIndependentOfBufferSize()
 {
     EngineStats stats;
-    SlopeProbe  probe(stats, 48000);
+    DriftProbe  probe(stats, 48000);
 
-    // A starvation resync steps occupancy back up. Fitting across that step
-    // would measure the correction rather than the clock difference, so the
-    // fit must cover only samples from one side of it. Here the second
-    // segment is the longer one, and it drifts at -0.48 frames/s (-10 ppm).
-    for (int i = 0; i < 20; ++i)
-        probe.pushSample(static_cast<double>(i), 256.0 - 0.48 * i, 0);
-    for (int i = 20; i < 100; ++i)
-        probe.pushSample(static_cast<double>(i), 256.0 - 0.48 * (i - 20), 1);
-
-    double ppm = 0.0;
-    check(probe.estimatePpm(ppm), "estimates from the longest clean run");
-    checkNear(ppm, -10.0, 0.01, "resync step does not skew the slope");
-}
-
-void testDriftReportsUnderFrequentResyncs()
-{
-    EngineStats stats;
-    SlopeProbe  probe(stats, 48000);
-
-    // Real 128-frame behaviour at ~50 ppm: the buffer starves and resyncs
-    // every ~53 s, which is shorter than the fit window. An estimator that
-    // refused to fit across a resync would report nothing precisely when the
-    // drift is large enough to matter, so it must still produce a figure.
-    const double slopePerSecond = -2.4;   // frames/s, i.e. -50 ppm at 48 kHz
-    uint64_t     forwards       = 0;
-    double       fill           = 128.0;
-
-    for (int i = 0; i < 120; ++i) {
-        if (fill <= 0.0) {          // starvation: pointer resync back to target
-            fill = 128.0;
-            ++forwards;
-        }
-        probe.pushSample(static_cast<double>(i), fill, forwards);
-        fill += slopePerSecond;
+    double t = 4407.919;
+    probe.pushResync(t, 64.0);
+    for (const double interval : { 26.20, 26.04, 25.99, 26.05, 25.97, 25.85 }) {
+        t += interval;
+        probe.pushResync(t, 64.0);
     }
 
-    check(forwards >= 2, "the window really does span multiple resyncs");
-
     double ppm = 0.0;
-    check(probe.estimatePpm(ppm), "still reports a figure under frequent resyncs");
-    checkNear(ppm, -50.0, 0.5, "recovers the true drift between resyncs");
+    check(probe.estimatePpm(ppm), "estimates from the 64-frame run");
+    checkNear(ppm, -50.5, 1.5, "same drift reported at half the buffer size");
 }
 
-void testDriftFlatSignal()
+// The run rarely begins exactly at a resync, so the first interval is short by
+// however far into it the process started. A mean would be dragged toward the
+// truncated value; the median discards it.
+void testDriftIgnoresTruncatedFirstInterval()
 {
     EngineStats stats;
-    SlopeProbe  probe(stats, 48000);
+    DriftProbe  probe(stats, 48000);
 
-    // Matched clocks: occupancy holds steady, so drift is ~0 ppm. This is the
-    // signature that says the first xrun was a scheduling miss, not drift.
-    for (int i = 0; i < 60; ++i)
-        probe.pushSample(static_cast<double>(i), 192.0, 0);
+    double t = 4392.540;
+    probe.pushResync(t, 80.0);
+    t += 15.38;                       // short: the run started mid-interval
+    probe.pushResync(t, 64.0);
+    for (const double interval : { 26.20, 26.04, 25.99, 26.05, 25.97 }) {
+        t += interval;
+        probe.pushResync(t, 64.0);
+    }
 
     double ppm = 0.0;
-    check(probe.estimatePpm(ppm), "estimates a slope for a flat signal");
-    checkNear(ppm, 0.0, 1e-9, "flat occupancy reports no drift");
+    check(probe.estimatePpm(ppm), "estimates despite a truncated first interval");
+    checkNear(ppm, -50.5, 1.5, "startup transient does not skew the estimate");
 }
 
 } // namespace
@@ -302,11 +287,10 @@ int main()
     testEventRingOverflow();
     testEventNames();
 
-    testDriftNeedsEnoughSamples();
-    testDriftMeasuresSlope();
-    testDriftIgnoresResyncDiscontinuity();
-    testDriftReportsUnderFrequentResyncs();
-    testDriftFlatSignal();
+    testDriftNeedsTwoIntervals();
+    testDriftFrom128FrameRun();
+    testDriftIsIndependentOfBufferSize();
+    testDriftIgnoresTruncatedFirstInterval();
 
     if (failures != 0) {
         std::fprintf(stderr, "engine stats and drift estimation: FAIL (%d)\n", failures);
