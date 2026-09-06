@@ -150,26 +150,41 @@ private:
 
     /**
      * Least-squares slope of fill over the window, in frames per second.
-     * Returns false when the window is too short, or when a pointer resync
-     * happened inside it -- a forward is a discontinuity in occupancy, so
-     * fitting across one would report the correction rather than the drift.
+     *
+     * A resync is a step discontinuity in occupancy, so fitting across one
+     * would measure the correction rather than the clock difference. Rather
+     * than discard any window containing one, this fits the longest run of
+     * samples between resyncs. That matters because a large drift starves the
+     * buffer more often than the window is long: refusing to fit across a
+     * resync would then never produce an estimate at exactly the times the
+     * drift is worth reporting.
      */
     bool slope(double& framesPerSecond) const
     {
         if (count_ < kMinSamples) return false;
 
-        // The forward count only ever increases, so comparing the endpoints is
-        // enough to tell whether a resync happened anywhere in the window.
-        if (samples_[count_ - 1].forwards != samples_[0].forwards) return false;
+        // Find the longest span sharing a single forward count. The counter is
+        // monotonic, so equal endpoints imply no resync anywhere between them.
+        unsigned bestBegin = 0, bestLen = 0;
+        unsigned runBegin  = 0;
+        for (unsigned i = 1; i <= count_; ++i) {
+            if (i == count_ || samples_[i].forwards != samples_[runBegin].forwards) {
+                const unsigned len = i - runBegin;
+                if (len > bestLen) { bestLen = len; bestBegin = runBegin; }
+                runBegin = i;
+            }
+        }
+
+        if (bestLen < kMinSamples) return false;
 
         double sumX = 0, sumY = 0, sumXX = 0, sumXY = 0;
-        for (unsigned i = 0; i < count_; ++i) {
+        for (unsigned i = bestBegin; i < bestBegin + bestLen; ++i) {
             const double x = samples_[i].seconds;
             const double y = samples_[i].fill;
             sumX += x; sumY += y; sumXX += x * x; sumXY += x * y;
         }
 
-        const double n     = static_cast<double>(count_);
+        const double n     = static_cast<double>(bestLen);
         const double denom = n * sumXX - sumX * sumX;
         if (denom == 0.0) return false;
 

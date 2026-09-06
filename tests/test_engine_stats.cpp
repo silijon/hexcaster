@@ -231,23 +231,47 @@ void testDriftIgnoresResyncDiscontinuity()
     EngineStats stats;
     SlopeProbe  probe(stats, 48000);
 
-    // A starvation resync jumps occupancy back up. Fitting across that step
-    // would measure the correction rather than the clock difference, so a
-    // window containing one must not report a drift figure.
-    for (int i = 0; i < 30; ++i)
-        probe.pushSample(static_cast<double>(i), 256.0 - 2.0 * i, 0);
-    for (int i = 30; i < 60; ++i)
-        probe.pushSample(static_cast<double>(i), 256.0 - 2.0 * (i - 30), 1);
+    // A starvation resync steps occupancy back up. Fitting across that step
+    // would measure the correction rather than the clock difference, so the
+    // fit must cover only samples from one side of it. Here the second
+    // segment is the longer one, and it drifts at -0.48 frames/s (-10 ppm).
+    for (int i = 0; i < 20; ++i)
+        probe.pushSample(static_cast<double>(i), 256.0 - 0.48 * i, 0);
+    for (int i = 20; i < 100; ++i)
+        probe.pushSample(static_cast<double>(i), 256.0 - 0.48 * (i - 20), 1);
 
     double ppm = 0.0;
-    check(!probe.estimatePpm(ppm), "no estimate across a pointer resync");
+    check(probe.estimatePpm(ppm), "estimates from the longest clean run");
+    checkNear(ppm, -10.0, 0.01, "resync step does not skew the slope");
+}
 
-    // Once the resync scrolls out of the window, estimates resume.
-    for (int i = 60; i < 200; ++i)
-        probe.pushSample(static_cast<double>(i), 100.0 + 0.48 * (i - 60), 1);
+void testDriftReportsUnderFrequentResyncs()
+{
+    EngineStats stats;
+    SlopeProbe  probe(stats, 48000);
 
-    check(probe.estimatePpm(ppm), "estimates resume past the discontinuity");
-    checkNear(ppm, 10.0, 0.01, "positive drift when capture outruns playback");
+    // Real 128-frame behaviour at ~50 ppm: the buffer starves and resyncs
+    // every ~53 s, which is shorter than the fit window. An estimator that
+    // refused to fit across a resync would report nothing precisely when the
+    // drift is large enough to matter, so it must still produce a figure.
+    const double slopePerSecond = -2.4;   // frames/s, i.e. -50 ppm at 48 kHz
+    uint64_t     forwards       = 0;
+    double       fill           = 128.0;
+
+    for (int i = 0; i < 120; ++i) {
+        if (fill <= 0.0) {          // starvation: pointer resync back to target
+            fill = 128.0;
+            ++forwards;
+        }
+        probe.pushSample(static_cast<double>(i), fill, forwards);
+        fill += slopePerSecond;
+    }
+
+    check(forwards >= 2, "the window really does span multiple resyncs");
+
+    double ppm = 0.0;
+    check(probe.estimatePpm(ppm), "still reports a figure under frequent resyncs");
+    checkNear(ppm, -50.0, 0.5, "recovers the true drift between resyncs");
 }
 
 void testDriftFlatSignal()
@@ -281,6 +305,7 @@ int main()
     testDriftNeedsEnoughSamples();
     testDriftMeasuresSlope();
     testDriftIgnoresResyncDiscontinuity();
+    testDriftReportsUnderFrequentResyncs();
     testDriftFlatSignal();
 
     if (failures != 0) {

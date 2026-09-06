@@ -52,8 +52,72 @@ an SPSC ring and an adaptive resampler) is deliberately deferred until the
 measured ppm figure says whether the first xrun is clock drift or a scheduling
 miss. See "Recommended investigation sequence" below.
 
-**Not yet verified on hardware.** The changes compile against the ALSA API but
-have not been run on the Pi 5. The soak gates below are still outstanding.
+## Hardware result (2026-09-06)
+
+The mitigation holds, and the cause of the first xrun is now measured.
+
+Two runs on the Pi 5, both `freewheel`, playing through the rig:
+
+| | 256 frames | 128 frames |
+|---|---|---|
+| Duration | ~18 min | ~6 min |
+| Playback starvations | 3 | 5 |
+| Interval between starvations | 104.7 s, 105.5 s | 52.8 s, 52.8 s, 52.8 s, 52.6 s |
+| Capture xruns | 0 | 0 |
+| Peak cycle | 6.0-6.5 ms | 3.0-4.1 ms |
+| Kernel DMA faults | none | none |
+| Playback DMA restarts | 0 | 0 |
+
+Audio was clean to the listener in both runs; the starvations were not audible
+as dropouts.
+
+**The kernel path is confirmed unreachable.** Underruns now occur, are absorbed
+by the free-running stream, and the machine keeps playing. Previously the first
+underrun at 128 frames oopsed the kernel within 10-30 s and required a reboot.
+
+**The first xrun is clock drift, not scheduling.** The starvation intervals are
+near-constant and scale exactly with buffer size: 52.8 s at a 128-frame buffer
+(256-frame ring) and ~105 s at 256 (512-frame ring). Random scheduling misses
+would not be periodic, and would not double when the buffer doubles. Each
+interval drains one buffer's headroom:
+
+```text
+128 frames: 128 frames / 52.8 s = 2.424 frames/s -> 50.5 ppm
+256 frames: 256 frames / 105.1 s = 2.436 frames/s -> 50.8 ppm
+```
+
+**Measured drift: approximately 50.6 ppm**, playback consuming faster than
+capture supplies. Two independent buffer sizes agree to within 0.5 %.
+
+Headroom is not the constraint: peak cycle time was 3.0 ms against a 2.67 ms
+period budget at 128 frames, and the excess is the blocking read rather than
+DSP overrun, since capture never overran once in either run. Scheduling
+hardening alone would therefore not fix this; it would only lengthen the
+interval between starvations.
+
+### Consequences
+
+- Phase 3 (clock-domain decoupling with an adaptive resampler) is the correct
+  next step, and the servo can be seeded with -50.6 ppm so it locks
+  immediately.
+- Phase 4 scheduling hardening is not on the critical path for 128-frame
+  stability. It remains worthwhile for jitter margin.
+- 50 ppm is large for two nominally 48 kHz clocks. Worth confirming which
+  device is off nominal before assuming the figure is fixed; it may vary with
+  temperature or between iRig units.
+
+### Estimator defect found by this run
+
+The drift monitor reported `(pending)` for the entire 128-frame run instead of
+the figure derived above. Its fit window is 120 s, but starvations arrived
+every 52.8 s, so every window contained a pointer resync and the
+reject-any-resync guard suppressed every estimate. The guard was correct in
+isolation and useless in practice: it went silent exactly when the drift was
+large enough to matter. It now fits the longest run of samples between resyncs
+instead, and `testDriftReportsUnderFrequentResyncs` covers this case.
+
+The ppm figures above were derived by hand from the starvation periodicity in
+the logs, which is independent of that defect.
 
 ## Summary
 
@@ -341,14 +405,15 @@ safe failure mode and the initial xrun is characterized.
 2. **Collect processing metrics at 256 frames.** Partly served: `EngineStats`
    reports peak cycle time per 30 s window and the counters. Mean/p95/p99 and
    thermals are not yet recorded.
-3. **Soak 256 frames.** Outstanding. Run long enough to determine whether 256
-   frames prevents the first xrun or merely delays it.
-4. **Test 128 frames.** Outstanding, and now safe to run with the default
-   freewheel policy. Use `fail-fast` when the goal is to freeze state at the
-   first xrun instead of continuing.
-5. **Measure clock drift.** Instrumented via `DriftMonitor`; the ppm figure
-   still needs to be collected on hardware.
-6. **Design clock-domain handling.** Deferred pending step 5. Planned shape:
+3. ~~**Soak 256 frames.**~~ Done. 256 frames delays the first xrun rather than
+   preventing it: starvations arrive every ~105 s instead of every ~53 s.
+4. ~~**Test 128 frames.**~~ Done, and safe: starvations are absorbed with no
+   kernel fault. A longer soak is still worth running to confirm stability
+   over hours rather than minutes.
+5. ~~**Measure clock drift.**~~ Done: approximately 50.6 ppm, playback fast
+   relative to capture. See "Hardware result" above.
+6. **Design clock-domain handling.** Now the critical path, and confirmed as
+   the right fix by the measurement. Planned shape:
    split capture and playback onto separate threads across an SPSC ring, with a
    hand-rolled cubic interpolator whose ratio is servoed from ring fill error.
    The playback stream stays continuously open, which the mitigation already
@@ -408,10 +473,18 @@ The issue is not considered resolved until all of the following hold:
 
 ## Unresolved questions
 
-- Is the first 128-frame xrun caused primarily by clock drift, a realtime
-  deadline miss, or both?
-- How long can 256-frame operation run before an xrun under sustained use?
-- What is the measured rate difference between the iRig and HiFiBerry clocks?
+Answered on 2026-09-06: the first xrun is clock drift, not a deadline miss;
+256-frame operation starves every ~105 s under sustained use; and the measured
+iRig-versus-HiFiBerry difference is approximately 50.6 ppm. See "Hardware
+result" above.
+
+Still open:
+
+- Which of the two clocks is off nominal, and does the 50.6 ppm figure hold
+  across temperature and across different iRig units? The resampler servo
+  handles a varying ratio, but a fixed offset this large is worth attributing.
+- Does 128-frame operation stay clean over hours, not just minutes, once the
+  resampler removes the periodic starvation?
 - Is there a Raspberry Pi kernel release or patch that fixes issues #7320 and
   #7322 for this exact HiFiBerry/PCM512x configuration?
 - Can the relevant I2S modules be reloaded safely on this hardware, or is a

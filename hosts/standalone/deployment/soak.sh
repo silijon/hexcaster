@@ -50,6 +50,15 @@ if ! command -v "$BIN" >/dev/null 2>&1 && [[ ! -x $BIN ]]; then
     exit 2
 fi
 
+# A binary predating the mitigation rejects --xrun-policy and exits instantly,
+# which otherwise looks like a completed run with an empty log.
+if ! "$BIN" --help 2>&1 | grep -q -- '--xrun-policy'; then
+    echo "error: '$BIN' predates the xrun-policy mitigation." >&2
+    echo "       Rebuild from the pi5-i2s-dma-mitigation branch, or point" >&2
+    echo "       HEXCASTER_BIN at the new build." >&2
+    exit 2
+fi
+
 STAMP=$(date +%Y%m%d-%H%M%S)
 LOG="soak-${BUFFER}f-${POLICY}-${STAMP}.log"
 
