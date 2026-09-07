@@ -65,6 +65,8 @@ struct Args {
     unsigned int periods        = 2;
     hexcaster::AlsaAudioEngine::XrunPolicy xrunPolicy =
         hexcaster::AlsaAudioEngine::XrunPolicy::Freewheel;
+    bool         decouple       = false;
+    float        driftPpm       = 0.f;
     float        gainDb                = 0.f;
     float        inputLevelDBu         = hexcaster::kDefaultInterfaceInputLevelDBu;
     float        gateThresholdDb      = -60.f;
@@ -97,6 +99,10 @@ static void printUsage(const char* prog)
         "  --periods <n>               ALSA periods per buffer  [default: 2]\n"
         "  --xrun-policy <mode>        On xrun: freewheel (keep running) or\n"
         "                              fail-fast (stop for diagnosis)  [freewheel]\n"
+        "  --decouple                  Split capture/playback threads with an\n"
+        "                              adaptive resampler between them\n"
+        "  --drift-ppm <ppm>           Seed the resampler servo with a measured\n"
+        "                              clock offset (e.g. -51)  [default: 0]\n"
         "  --gain <dB>                 Initial model-relative input trim  [-12, +12] dB  [0]\n"
         "  --input-level-dbu <dBu>     Capture-interface level at 0 dBFS  [default: 11.63]\n"
         "  --gate-threshold <dB>       Noise gate threshold  [-80, 0] dB  [default: -60]\n"
@@ -219,6 +225,16 @@ static bool parseArgs(int argc, char** argv, Args& args)
                 return false;
             }
             args.periods = static_cast<unsigned int>(p);
+        } else if (std::strcmp(key, "--decouple") == 0) {
+            args.decouple = true;
+        } else if (std::strcmp(key, "--drift-ppm") == 0) {
+            const char* v = nextArg(); if (!v) return false;
+            args.driftPpm = static_cast<float>(std::atof(v));
+            if (args.driftPpm < -500.f || args.driftPpm > 500.f) {
+                std::fprintf(stderr,
+                    "Error: --drift-ppm must be within [-500, 500], got %s\n", v);
+                return false;
+            }
         } else if (std::strcmp(key, "--xrun-policy") == 0) {
             const char* v = nextArg(); if (!v) return false;
             if (std::strcmp(v, "freewheel") == 0) {
@@ -493,6 +509,7 @@ int main(int argc, char** argv)
 
     hexcaster::AlsaAudioEngine engine;
     engine.setXrunPolicy(args.xrunPolicy);
+    engine.setClockDecoupling(args.decouple, static_cast<double>(args.driftPpm));
     if (!engine.open(audioConfig)) {
         std::fprintf(stderr, "Error: %s\n", engine.errorMessage().c_str());
         return 1;

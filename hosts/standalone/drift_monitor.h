@@ -211,6 +211,17 @@ private:
                 static_cast<unsigned long long>(stats_.captureXruns()),
                 static_cast<double>(maxCycleNs) / 1e6);
         }
+
+        // Decoupled mode only: the resampler servo's view. A held ring fill
+        // and a servo ppm near the measured offset are what "locked" looks
+        // like in a soak log.
+        if (stats_.lastRingFill() != 0 || stats_.servoPpm() != 0.0) {
+            std::fprintf(stderr,
+                "[drift] servo=%+.2f ppm  ring=%ld  ring-starved=%llu ring-overrun=%llu\n",
+                stats_.servoPpm(), stats_.lastRingFill(),
+                static_cast<unsigned long long>(stats_.ringStarvations()),
+                static_cast<unsigned long long>(stats_.ringOverruns()));
+        }
     }
 
     void reportSummary()
@@ -237,6 +248,14 @@ private:
             static_cast<unsigned long long>(stats_.framesRead()),
             static_cast<unsigned long long>(stats_.framesWritten()),
             stats_.minPlaybackFill());
+
+        if (stats_.lastRingFill() != 0 || stats_.servoPpm() != 0.0) {
+            std::fprintf(stderr,
+                "[drift] summary: servo=%+.2f ppm  ring-starved=%llu ring-overrun=%llu\n",
+                stats_.servoPpm(),
+                static_cast<unsigned long long>(stats_.ringStarvations()),
+                static_cast<unsigned long long>(stats_.ringOverruns()));
+        }
 
         // This must be zero. A non-zero value means the playback stream was
         // restarted, which is the sequence that oopses the Pi 5 kernel.

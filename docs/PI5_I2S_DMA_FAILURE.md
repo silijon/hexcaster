@@ -47,10 +47,25 @@ checks its writes; and `mlockall()` is called now that the unit already grants
 Config: the service unit ships `Restart=no` and a 256-frame default buffer
 while this is under investigation.
 
-**Not yet done:** clock-domain decoupling (capture/playback thread split with
-an SPSC ring and an adaptive resampler) is deliberately deferred until the
-measured ppm figure says whether the first xrun is clock drift or a scheduling
-miss. See "Recommended investigation sequence" below.
+**Clock-domain decoupling (branch `spsc-clock-decoupling`):** with the drift
+measured at ~51 ppm and attributed to the clocks, the fix is implemented behind
+`--decouple`. run() splits into a capture thread (read, NAM, push to a
+lock-free SPSC ring) and a playback thread (pull through a 4-point Catmull-Rom
+resampler, write), each paced by its own device clock. A PI servo on ring
+occupancy trims the resampling ratio so the ~51 ppm deficit is generated
+rather than accumulated; `--drift-ppm -51` seeds it so it starts locked
+instead of hunting. Target ring fill is half a block (~1.3 ms added latency at
+128 frames). The synchronous path is unchanged and remains the default, so the
+two modes can be A/B'd on the same build:
+
+```sh
+./soak.sh --model <m.nam> --buffer 128 --minutes 120 --decouple --drift-ppm -51
+```
+
+Soak logs gain a `[drift] servo=... ring=...` line in decoupled mode; success
+is ring-starved=0 with the servo parked near the measured offset. All
+kernel-protection behavior (free-running playback, capture-only recovery)
+applies identically in both modes. Not yet run on hardware.
 
 ## Hardware result (2026-09-06)
 

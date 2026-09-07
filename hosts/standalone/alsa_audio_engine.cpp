@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 // Linux-only errno values that ALSA reports. Defined here so this file still
 // compiles on hosts whose <cerrno> lacks them; the Pi build uses the real ones.
@@ -106,6 +107,18 @@ bool AlsaAudioEngine::open(const Config& config)
         static_cast<std::size_t>(frames) * playbackChannels_ * bytesPerSample(playbackFmt_), 0);
     silenceRaw_.assign(playbackRaw_.size(), 0);
     monoBuffer_.assign(static_cast<std::size_t>(frames), 0.f);
+
+    if (decouple_) {
+        // Target fill is half a block: the ring's added latency is roughly
+        // target plus half a block on average, and the servo tuning was
+        // validated at exactly this depth against the measured offset.
+        // Capacity leaves room for the target, a block in flight, and slack
+        // for scheduling jitter.
+        const std::size_t f = static_cast<std::size_t>(frames);
+        ring_.prepare(f * 4 < 256 ? 256 : f * 4);
+        resampler_.prepare(static_cast<double>(f) / 2.0, seedPpm_);
+        playbackMono_.assign(f, 0.f);
+    }
 
     return true;
 }
@@ -318,6 +331,7 @@ void AlsaAudioEngine::run()
     }
 
     failed_ = false;
+    failFlag_.store(false, std::memory_order_relaxed);
 
     // Lock the process image into RAM. The service unit already grants
     // LimitMEMLOCK=infinity; a major fault mid-block costs far more than the
@@ -327,18 +341,9 @@ void AlsaAudioEngine::run()
                      std::strerror(errno));
     }
 
-    // Request SCHED_FIFO real-time priority (best-effort)
-    {
-        struct sched_param sp{};
-        sp.sched_priority = 70;
-        if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) {
-            std::fprintf(stderr,
-                "Warning: could not set RT priority (SCHED_FIFO). "
-                "Run as root or add to 'audio' group with RT limits.\n");
-        } else {
-            std::fprintf(stderr, "RT priority set (SCHED_FIFO, priority 70).\n");
-        }
-    }
+    // The main thread promotes itself for the synchronous path; the decoupled
+    // threads each promote themselves on entry.
+    if (!decouple_) setRtPriority(70, "audio");
 
     // Streams are always on separate devices -- prepare both independently.
     // This is the one permitted playback prepare: the stream is in SETUP and
@@ -354,101 +359,244 @@ void AlsaAudioEngine::run()
     const int frames = static_cast<int>(transferFrames_);
 
     std::fprintf(stderr,
-        "Audio engine running: in=%s out=%s rate=%u frames=%d policy=%s\n",
+        "Audio engine running: in=%s out=%s rate=%u frames=%d policy=%s mode=%s\n",
         config_.inputDevice.c_str(), config_.outputDevice.c_str(),
         captureRate_, frames,
-        xrunPolicy_ == XrunPolicy::FailFast ? "fail-fast" : "freewheel");
+        xrunPolicy_ == XrunPolicy::FailFast ? "fail-fast" : "freewheel",
+        decouple_ ? "decoupled" : "synchronous");
+
+    if (decouple_) {
+        std::fprintf(stderr,
+            "Clock decoupling: ring=%zu frames, target fill=%zu, servo seed=%+.1f ppm\n",
+            ring_.capacity(),
+            static_cast<std::size_t>(transferFrames_ / 2), seedPpm_);
+
+        // Playback gets the higher priority: its deadline is the one the DAC
+        // enforces, and its work (resample + convert + write) is far lighter
+        // than the capture side's NAM inference.
+        std::thread capture([this, frames]  { captureLoop(frames); });
+        std::thread playback([this, frames] { playbackLoop(frames); });
+        capture.join();
+        playback.join();
+    } else {
+        runSynchronous(frames);
+    }
+
+    std::fprintf(stderr, "Audio engine stopped.\n");
+}
+
+// ---------------------------------------------------------------------------
+// Shared per-block helpers
+// ---------------------------------------------------------------------------
+
+AlsaAudioEngine::ReadStatus AlsaAudioEngine::readCapture(int frames,
+                                                         uint64_t cycleStart)
+{
+    const snd_pcm_sframes_t n =
+        snd_pcm_readi(captureHandle_, captureRaw_.data(), frames);
+
+    if (n < 0) {
+        const int err = static_cast<int>(n);
+
+        if (err == -EINTR || err == -EAGAIN) {
+            stats_.countInterrupted();
+            stats_.pushEvent(cycleStart, EngineEventKind::Interrupted, err);
+            return ReadStatus::Retry;
+        }
+
+        if (err == -ESTRPIPE) {
+            stats_.countSuspend();
+            stats_.pushEvent(cycleStart, EngineEventKind::Suspended, err);
+            return resumeStream(captureHandle_, true) ? ReadStatus::Retry
+                                                      : ReadStatus::Fatal;
+        }
+
+        if (err == -EPIPE) {
+            stats_.countCaptureXrun();
+            stats_.pushEvent(cycleStart, EngineEventKind::CaptureXrun, err);
+            if (xrunPolicy_ == XrunPolicy::FailFast) {
+                fail("Capture overrun with --xrun-policy=fail-fast");
+                return ReadStatus::Fatal;
+            }
+            return recoverCapture() ? ReadStatus::Retry : ReadStatus::Fatal;
+        }
+
+        fail(std::string("Capture failed: ") + snd_strerror(err));
+        stats_.pushEvent(cycleStart, EngineEventKind::CaptureRecoverFailed, err);
+        return ReadStatus::Fatal;
+    }
+
+    // Short read -- skip block, don't hand garbage downstream
+    if (n != frames) {
+        stats_.countShortRead();
+        stats_.pushEvent(cycleStart, EngineEventKind::ShortRead, 0, n);
+        return ReadStatus::Retry;
+    }
+
+    stats_.addFramesRead(n);
+    return ReadStatus::Ok;
+}
+
+bool AlsaAudioEngine::writePlayback(int frames, uint64_t cycleStart)
+{
+    // Playback occupancy: detect and correct starvation before writing
+    if (!servicePlaybackFill(cycleStart)) return false;
+
+    const snd_pcm_sframes_t n =
+        snd_pcm_writei(playbackHandle_, playbackRaw_.data(), frames);
+
+    if (n < 0) {
+        const int err = static_cast<int>(n);
+
+        if (err == -EINTR || err == -EAGAIN) {
+            stats_.countInterrupted();
+            stats_.pushEvent(cycleStart, EngineEventKind::Interrupted, err);
+            return true;   // dropped block; the free-running stream plays silence
+        }
+
+        // Any other playback error is fatal by design. Recovering would mean
+        // dropping and re-preparing the stream, which is exactly the DMA
+        // restart that crashes this kernel. -EPIPE in particular should be
+        // unreachable now that stop_threshold is at the boundary; seeing it
+        // means the sw_params did not take effect.
+        stats_.pushEvent(cycleStart, EngineEventKind::PlaybackError, err);
+        fail(std::string("Playback failed: ") + snd_strerror(err) +
+             " (not recovered -- restarting I2S DMA is unsafe on this kernel)");
+        return false;
+    }
+
+    stats_.addFramesWritten(n);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Synchronous loop (the original single-thread path, kept for A/B testing)
+// ---------------------------------------------------------------------------
+
+void AlsaAudioEngine::runSynchronous(int frames)
+{
+    while (running_.load(std::memory_order_acquire)) {
+
+        const uint64_t cycleStart = nowNs();
+
+        switch (readCapture(frames, cycleStart)) {
+            case ReadStatus::Ok:    break;
+            case ReadStatus::Retry: continue;
+            case ReadStatus::Fatal: return;
+        }
+
+        deinterleaveCapture(captureRaw_.data(), monoBuffer_.data(),
+                             frames, captureChannels_, config_.inputChannel);
+
+        callback_(monoBuffer_.data(), frames);
+
+        interleavePlayback(monoBuffer_.data(), playbackRaw_.data(),
+                            frames, playbackChannels_, config_.outputChannels);
+
+        if (!writePlayback(frames, cycleStart)) return;
+
+        stats_.recordCycle(nowNs() - cycleStart);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoupled mode: capture thread
+//
+// Paced by the iRig's clock through the blocking read. Owns the DSP: NAM runs
+// here, so this thread carries the heavy work at slightly lower priority than
+// the playback deadline.
+// ---------------------------------------------------------------------------
+
+void AlsaAudioEngine::captureLoop(int frames)
+{
+    setRtPriority(70, "capture");
 
     while (running_.load(std::memory_order_acquire)) {
 
         const uint64_t cycleStart = nowNs();
 
-        // --- Capture ---
-        snd_pcm_sframes_t n = snd_pcm_readi(captureHandle_, captureRaw_.data(), frames);
-
-        if (n < 0) {
-            const int err = static_cast<int>(n);
-
-            if (err == -EINTR || err == -EAGAIN) {
-                stats_.countInterrupted();
-                stats_.pushEvent(cycleStart, EngineEventKind::Interrupted, err);
-                continue;
-            }
-
-            if (err == -ESTRPIPE) {
-                stats_.countSuspend();
-                stats_.pushEvent(cycleStart, EngineEventKind::Suspended, err);
-                if (!resumeStream(captureHandle_, true)) break;
-                continue;
-            }
-
-            if (err == -EPIPE) {
-                stats_.countCaptureXrun();
-                stats_.pushEvent(cycleStart, EngineEventKind::CaptureXrun, err);
-                if (xrunPolicy_ == XrunPolicy::FailFast) {
-                    fail("Capture overrun with --xrun-policy=fail-fast");
-                    break;
-                }
-                if (!recoverCapture()) break;
-                continue;
-            }
-
-            fail(std::string("Capture failed: ") + snd_strerror(err));
-            stats_.pushEvent(cycleStart, EngineEventKind::CaptureRecoverFailed, err);
-            break;
+        switch (readCapture(frames, cycleStart)) {
+            case ReadStatus::Ok:    break;
+            case ReadStatus::Retry: continue;
+            case ReadStatus::Fatal: return;
         }
 
-        // Short read -- skip block, don't write garbage to output
-        if (n != frames) {
-            stats_.countShortRead();
-            stats_.pushEvent(cycleStart, EngineEventKind::ShortRead, 0, n);
-            continue;
-        }
-
-        stats_.addFramesRead(n);
-
-        // --- Convert capture -> mono float ---
         deinterleaveCapture(captureRaw_.data(), monoBuffer_.data(),
                              frames, captureChannels_, config_.inputChannel);
 
-        // --- DSP ---
         callback_(monoBuffer_.data(), frames);
 
-        // --- Convert mono float -> playback ---
-        interleavePlayback(monoBuffer_.data(), playbackRaw_.data(),
-                            frames, playbackChannels_, config_.outputChannels);
-
-        // --- Playback occupancy: detect and correct starvation before writing
-        if (!servicePlaybackFill(cycleStart)) break;
-
-        // --- Playback ---
-        n = snd_pcm_writei(playbackHandle_, playbackRaw_.data(), frames);
-
-        if (n < 0) {
-            const int err = static_cast<int>(n);
-
-            if (err == -EINTR || err == -EAGAIN) {
-                stats_.countInterrupted();
-                stats_.pushEvent(cycleStart, EngineEventKind::Interrupted, err);
-                continue;
-            }
-
-            // Any other playback error is fatal by design. Recovering would
-            // mean dropping and re-preparing the stream, which is exactly the
-            // DMA restart that crashes this kernel. -EPIPE in particular
-            // should be unreachable now that stop_threshold is at the
-            // boundary; seeing it means the sw_params did not take effect.
-            stats_.pushEvent(cycleStart, EngineEventKind::PlaybackError, err);
-            fail(std::string("Playback failed: ") + snd_strerror(err) +
-                 " (not recovered -- restarting I2S DMA is unsafe on this kernel)");
-            break;
+        // Hand the block to the playback thread. A short push means the
+        // consumer has stalled and the ring is full; drop the tail and count
+        // it rather than block a realtime thread.
+        const std::size_t pushed =
+            ring_.push(monoBuffer_.data(), static_cast<std::size_t>(frames));
+        if (pushed < static_cast<std::size_t>(frames)) {
+            stats_.countRingOverrun();
+            stats_.pushEvent(cycleStart, EngineEventKind::RingOverrun, 0,
+                             static_cast<long>(frames - pushed));
         }
 
-        stats_.addFramesWritten(n);
         stats_.recordCycle(nowNs() - cycleStart);
     }
+}
 
-    std::fprintf(stderr, "Audio engine stopped.\n");
+// ---------------------------------------------------------------------------
+// Decoupled mode: playback thread
+//
+// Paced by the HiFiBerry's clock through the blocking write. Pulls from the
+// ring through the adaptive resampler, whose servo holds ring occupancy at the
+// target by trimming the consumption rate -- that is what cancels the ~51 ppm
+// clock offset instead of letting it drain the buffer.
+// ---------------------------------------------------------------------------
+
+void AlsaAudioEngine::playbackLoop(int frames)
+{
+    setRtPriority(72, "playback");
+
+    while (running_.load(std::memory_order_acquire)) {
+
+        const uint64_t cycleStart = nowNs();
+
+        // The servo convention is occupancy after this block is consumed.
+        // Measured before the pull, that is current size minus one block; the
+        // capture thread's pushes land at arbitrary points against this, and
+        // the servo's slow gains average that jitter out.
+        const long fillNow = static_cast<long>(ring_.size());
+        resampler_.updateRatio(static_cast<double>(fillNow) -
+                               static_cast<double>(frames));
+        stats_.recordRingFill(fillNow);
+        stats_.recordServoPpm(resampler_.ppm());
+
+        const std::size_t got =
+            resampler_.process(ring_, playbackMono_.data(),
+                               static_cast<std::size_t>(frames));
+
+        if (got < static_cast<std::size_t>(frames)) {
+            // Ring ran dry (capture stalled, or startup before the first
+            // block). Pad with silence and keep the write cadence -- the
+            // stream must keep running.
+            for (std::size_t i = got; i < static_cast<std::size_t>(frames); ++i)
+                playbackMono_[i] = 0.f;
+
+            // Startup produces one expected shortfall before capture's first
+            // push; only count starvation once real audio has flowed.
+            if (stats_.framesRead() > 0) {
+                stats_.countRingStarved();
+                stats_.pushEvent(cycleStart, EngineEventKind::RingStarved, 0,
+                                 static_cast<long>(frames - got));
+                if (xrunPolicy_ == XrunPolicy::FailFast) {
+                    fail("Decoupling ring starved with --xrun-policy=fail-fast");
+                    return;
+                }
+            }
+        }
+
+        interleavePlayback(playbackMono_.data(), playbackRaw_.data(),
+                            frames, playbackChannels_, config_.outputChannels);
+
+        if (!writePlayback(frames, cycleStart)) return;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -460,6 +608,13 @@ void AlsaAudioEngine::stop()
     running_.store(false, std::memory_order_release);
     // Abort any in-progress snd_pcm_readi so the audio loop unblocks
     // immediately rather than waiting for the next period to arrive.
+    //
+    // Deliberately no drop on the playback handle: dropping it is the DMA
+    // STOP this whole design exists to avoid, and it is not needed to unblock
+    // anything -- with stop_threshold at the boundary (openHandle sw params)
+    // the stream keeps consuming, so a blocked writei always returns within a
+    // period and both the synchronous loop and the playback thread observe
+    // running_ == false. Changing either end of that pairing breaks shutdown.
     if (captureHandle_) snd_pcm_drop(captureHandle_);
 }
 
@@ -493,10 +648,31 @@ uint64_t AlsaAudioEngine::nowNs()
 
 void AlsaAudioEngine::fail(const std::string& message)
 {
-    // Not RT-safe (allocates), but only ever runs on the way out of the loop.
-    errorMsg_ = message;
-    failed_   = true;
+    // Not RT-safe (allocates), but only ever runs on the way out of a loop.
+    // In decoupled mode both threads can fail concurrently: claim the flag
+    // atomically so exactly one of them writes errorMsg_ -- two unsynchronized
+    // std::string assignments would race. errorMsg_ is only read after run()
+    // has joined both threads.
+    if (!failFlag_.exchange(true, std::memory_order_acq_rel)) {
+        errorMsg_ = message;
+        failed_   = true;
+    }
     running_.store(false, std::memory_order_release);
+}
+
+void AlsaAudioEngine::setRtPriority(int priority, const char* threadName)
+{
+    struct sched_param sp{};
+    sp.sched_priority = priority;
+    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) {
+        std::fprintf(stderr,
+            "Warning: could not set RT priority for %s thread (SCHED_FIFO %d). "
+            "Run as root or add to 'audio' group with RT limits.\n",
+            threadName, priority);
+    } else {
+        std::fprintf(stderr, "RT priority set for %s thread (SCHED_FIFO %d).\n",
+                      threadName, priority);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -2,6 +2,8 @@
 
 #include "audio_engine.h"
 #include "engine_stats.h"
+#include "spsc_ring.h"
+#include "adaptive_resampler.h"
 
 #include <atomic>
 #include <string>
@@ -84,6 +86,30 @@ public:
     /** Select the xrun policy. Must be called before run(). */
     void setXrunPolicy(XrunPolicy policy) { xrunPolicy_ = policy; }
 
+    /**
+     * Enable clock-domain decoupling. Must be called before open().
+     *
+     * When enabled, run() splits into a capture thread (read, DSP, push to a
+     * lock-free ring) and a playback thread (pull through an adaptive
+     * resampler, write), each paced by its own device clock. The resampler's
+     * servo cancels the clock offset that otherwise drains the playback
+     * buffer -- measured at roughly -51 ppm on the Pi 5 rig, one starvation
+     * per ~52 s at 128 frames. See docs/PI5_I2S_DMA_FAILURE.md.
+     *
+     * When disabled (the default), run() is the original synchronous loop,
+     * kept intact so the two modes can be A/B tested on the same build.
+     *
+     * @param seedPpm Measured clock offset used to seed the servo, negative
+     *                when playback consumes faster than capture supplies.
+     *                Zero starts the servo unseeded; it still converges, but
+     *                hunts for tens of seconds first.
+     */
+    void setClockDecoupling(bool enabled, double seedPpm = 0.0)
+    {
+        decouple_ = enabled;
+        seedPpm_  = seedPpm;
+    }
+
     /** Observation counters and the deferred event ring. Safe to read anywhere. */
     EngineStats&       stats()       { return stats_; }
     const EngineStats& stats() const { return stats_; }
@@ -134,6 +160,36 @@ private:
 
     static uint64_t nowNs();
 
+    /** Best-effort SCHED_FIFO self-promotion for the calling thread. */
+    static void setRtPriority(int priority, const char* threadName);
+
+    // Outcome of one capture read attempt.
+    enum class ReadStatus {
+        Ok,      // captureRaw_ holds a full block
+        Retry,   // transient (EINTR, xrun recovered, short read) -- next cycle
+        Fatal,   // fail() has been called; leave the loop
+    };
+
+    /**
+     * Read one block into captureRaw_, with the full error discrimination
+     * (EINTR retry, ESTRPIPE resume, EPIPE capture-only recovery). Shared by
+     * the synchronous loop and the decoupled capture thread.
+     */
+    ReadStatus readCapture(int frames, uint64_t cycleStart);
+
+    /**
+     * Service playback occupancy and write one block from playbackRaw_.
+     * Returns false on a fatal error. Shared by the synchronous loop and the
+     * decoupled playback thread. A transient EINTR/EAGAIN drops the block and
+     * returns true -- the free-running stream plays kernel silence for it.
+     */
+    bool writePlayback(int frames, uint64_t cycleStart);
+
+    // The original single-thread loop, and the two halves of decoupled mode.
+    void runSynchronous(int frames);
+    void captureLoop(int frames);
+    void playbackLoop(int frames);
+
     // Interleaved raw buffer -> mono float (extract one channel)
     void deinterleaveCapture(const void* raw, float* mono,
                               int frames, int totalChannels, int channel);
@@ -152,8 +208,9 @@ private:
     unsigned int  playbackChannels_ = 2;
 
     // Negotiated per handle. Kept separate because the two devices negotiate
-    // independently; open() fails if their rate or period size disagree, which
-    // a single shared field used to hide.
+    // independently; a rate mismatch fails open(), a period mismatch is
+    // reconciled through transferFrames_. A single shared field used to hide
+    // both.
     unsigned int  captureRate_      = 0;
     unsigned int  playbackRate_     = 0;
     unsigned int  capturePeriod_    = 0;
@@ -183,7 +240,20 @@ private:
 
     XrunPolicy        xrunPolicy_ = XrunPolicy::Freewheel;
     bool              failed_     = false;
+    std::atomic<bool> failFlag_{ false };   // claims the right to set errorMsg_
     EngineStats       stats_;
+
+    // Clock-domain decoupling (setClockDecoupling). The ring carries post-DSP
+    // mono float from the capture thread to the playback thread; the resampler
+    // cancels the clock offset between the two devices.
+    bool              decouple_   = false;
+    double            seedPpm_    = 0.0;
+    SpscRing          ring_;
+    AdaptiveResampler resampler_;
+
+    // Playback thread's mono working buffer -- monoBuffer_ belongs to the
+    // capture side in decoupled mode, so the two threads never share one.
+    std::vector<float> playbackMono_;
 };
 
 } // namespace hexcaster

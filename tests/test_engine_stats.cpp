@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 namespace {
 
@@ -160,6 +161,57 @@ void testEventRingOverflow()
     check(dropped2 == 0,                             "drop count is not resurfaced");
 }
 
+// In decoupled mode the capture and playback threads both push events, so two
+// concurrent producers must never lose an event unaccounted or hand the reader
+// a half-written slot.
+void testEventRingConcurrentProducers()
+{
+    EngineStats stats;
+
+    constexpr unsigned kPerProducer = 20000;
+    auto producer = [&](EngineEventKind kind) {
+        for (unsigned i = 0; i < kPerProducer; ++i)
+            stats.pushEvent(i, kind, 0, static_cast<long>(i));
+    };
+
+    std::thread a(producer, EngineEventKind::CaptureXrun);
+    std::thread b(producer, EngineEventKind::RingStarved);
+
+    // Drain concurrently. Every event drained must be internally consistent:
+    // its detail always matches its timestamp, so a torn slot is detectable.
+    uint64_t total = 0, droppedTotal = 0;
+    bool     consistent = true;
+    EngineEvent buf[64];
+
+    auto drainSome = [&] {
+        uint64_t dropped = 0;
+        const unsigned n = stats.drain(buf, 64, dropped);
+        droppedTotal += dropped;
+        for (unsigned i = 0; i < n; ++i) {
+            if (buf[i].timestampNs != static_cast<uint64_t>(buf[i].detail))
+                consistent = false;
+            if (buf[i].kind != EngineEventKind::CaptureXrun &&
+                buf[i].kind != EngineEventKind::RingStarved)
+                consistent = false;
+        }
+        total += n;
+        return n;
+    };
+
+    // Drain while the producers run; they never block, so they always finish,
+    // after which every event is eventually either drained or counted dropped
+    // and this loop's condition closes.
+    while (total + droppedTotal < 2ull * kPerProducer)
+        drainSome();
+
+    a.join();
+    b.join();
+
+    check(consistent, "no drained event is torn or of an unknown kind");
+    check(total + droppedTotal == 2ull * kPerProducer,
+          "every event is either delivered or reported dropped");
+}
+
 void testEventNames()
 {
     // The monitor logs these strings; an unnamed kind would print "unknown".
@@ -171,6 +223,8 @@ void testEventNames()
         EngineEventKind::Suspended,
         EngineEventKind::ShortRead,
         EngineEventKind::Interrupted,
+        EngineEventKind::RingStarved,
+        EngineEventKind::RingOverrun,
     };
 
     for (const auto k : kinds) {
@@ -285,6 +339,7 @@ int main()
     testEventRingBasics();
     testEventRingPartialDrain();
     testEventRingOverflow();
+    testEventRingConcurrentProducers();
     testEventNames();
 
     testDriftNeedsTwoIntervals();
