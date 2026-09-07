@@ -29,6 +29,14 @@ target_include_directories(hexcaster_engine_stats_tests
 target_link_libraries(hexcaster_engine_stats_tests PRIVATE Threads::Threads)
 add_test(NAME engine_stats COMMAND hexcaster_engine_stats_tests)
 
+# Clock-domain decoupling: lock-free ring and servoed resampler. Also free of
+# ALSA. The concurrency test spawns a producer thread.
+add_executable(hexcaster_clock_decoupling_tests test_clock_decoupling.cpp)
+target_include_directories(hexcaster_clock_decoupling_tests
+  PRIVATE ${CMAKE_SOURCE_DIR}/hosts/standalone)
+target_link_libraries(hexcaster_clock_decoupling_tests PRIVATE Threads::Threads)
+add_test(NAME clock_decoupling COMMAND hexcaster_clock_decoupling_tests)
+
 add_executable(hexcaster_nam_a2_tests test_nam_a2.cpp)
 target_link_libraries(hexcaster_nam_a2_tests PRIVATE hexcaster_components)
 
