@@ -47,6 +47,9 @@ compile_commands.json
 *.aif
 *.aiff
 
+# Soak-test logs (kept outside the repo; see docs/PI5_I2S_DMA_FAILURE.md)
+soak-*.log
+
 # OS
 .DS_Store
 Thumbs.db
