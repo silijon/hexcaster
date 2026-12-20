@@ -37,7 +37,7 @@ ParamRegistry::kParamInfo = []() {
     // Mid-Sweep EQ
     info[idx(ParamId::EqGain_dB)]  = {    0.f, -12.f,  12.f };
     info[idx(ParamId::EqSweepHz)]  = { 1000.f, 100.f, 2500.f };
-    info[idx(ParamId::EqQ)]        = {    0.8f,  0.3f,   3.f };
+    info[idx(ParamId::EqQ)]        = {    1.f,    0.3f,  10.f };
 
     // Master Volume
     info[idx(ParamId::MasterVolume_dB)] = { 0.f, -60.f, 24.f };

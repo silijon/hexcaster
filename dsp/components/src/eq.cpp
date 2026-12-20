@@ -69,7 +69,7 @@ void MidSweepEQ::process(float* buffer, int numSamples)
 
 void MidSweepEQ::setGainDb (float db) { gainDb_.store (std::clamp(db,   -12.f,  12.f), std::memory_order_relaxed); }
 void MidSweepEQ::setSweepHz(float hz) { sweepHz_.store(std::clamp(hz,  100.f, 2500.f), std::memory_order_relaxed); }
-void MidSweepEQ::setQ      (float q)  { q_.store      (std::clamp(q,    0.3f,   3.f ), std::memory_order_relaxed); }
+void MidSweepEQ::setQ      (float q)  { q_.store      (std::clamp(q,    0.3f,  10.f ), std::memory_order_relaxed); }
 
 float MidSweepEQ::getGainDb()  const { return gainDb_.load (std::memory_order_relaxed); }
 float MidSweepEQ::getSweepHz() const { return sweepHz_.load(std::memory_order_relaxed); }

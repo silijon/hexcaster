@@ -15,7 +15,7 @@ namespace hexcaster {
  * Parameters:
  *   gainDb   -- boost/cut in dB at the center frequency.  [-12, +12], default 0
  *   sweepHz  -- center frequency of the bell filter.       [100, 2500] Hz, default 1000
- *   q        -- bandwidth (Q factor). Higher Q = narrower bell. [0.3, 3.0], default 0.8
+ *   q        -- bandwidth (Q factor). Higher Q = narrower bell. [0.3, 10.0], default 1.0
  *
  * Implementation:
  *   Biquad Direct Form II Transposed (DF2T) -- numerically stable, two delay elements.
@@ -40,7 +40,7 @@ public:
     // Control thread setters (atomic -- safe to call any time)
     void setGainDb (float db);   // clamped to [-12, +12]
     void setSweepHz(float hz);   // clamped to [100, 2500]
-    void setQ      (float q);    // clamped to [0.3, 3.0]
+    void setQ      (float q);    // clamped to [0.3, 10.0]
 
     float getGainDb()  const;
     float getSweepHz() const;
@@ -52,7 +52,7 @@ private:
     // --- Atomic parameters (control thread) ---
     std::atomic<float> gainDb_ {  0.f   };
     std::atomic<float> sweepHz_{ 1000.f };
-    std::atomic<float> q_      {  0.8f  };
+    std::atomic<float> q_      {  1.f    };
 
     // --- Audio thread state ---
     float sampleRate_ = 48000.f;

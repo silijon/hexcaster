@@ -30,7 +30,7 @@ ftxui::Element renderEqScreen(const MeterData&              data,
 
     auto infoRow = hbox(Elements{
         text(sweepEq
-            ? " Range: Gain [-12, +12] dB  |  Sweep [100, 2500] Hz  |  Q [0.3, 3.0]"
+            ? " Range: Gain [-12, +12] dB  |  Sweep [100, 2500] Hz  |  Q [0.3, 10.0]"
             : " Range: Gain [-32, +12] dB  |  Lo shelf @ 175 Hz  |  Hi shelf @ 3000 Hz") | dim,
     });
     return vbox(Elements{

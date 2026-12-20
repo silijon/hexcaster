@@ -26,6 +26,16 @@ int main()
 {
     using namespace hexcaster;
     ParamRegistry params;
+    MidSweepEQ qProbe;
+    if (params.get(ParamId::EqQ) != 1.f || qProbe.getQ() != 1.f) {
+        std::fprintf(stderr, "EQ Q must default to 1\n");
+        return 1;
+    }
+    qProbe.setQ(11.f);
+    if (qProbe.getQ() != 10.f) return 1;
+    qProbe.setQ(0.2f);
+    if (qProbe.getQ() != 0.3f) return 1;
+
     MidiMap midi;
     midi.map(1, ParamId::EqGain_dB);
     midi.map(2, ParamId::EqSweepHz);
@@ -33,13 +43,13 @@ int main()
     midi.dispatch(1, 127, params); // +12 dB
     midi.dispatch(2, 127, params);
     midi.dispatch(3, 127, params);
-    if (params.get(ParamId::EqSweepHz) != 2500.f || params.get(ParamId::EqQ) != 3.f) {
+    if (params.get(ParamId::EqSweepHz) != 2500.f || params.get(ParamId::EqQ) != 10.f) {
         std::fprintf(stderr, "MIDI range: sweep=%f Q=%f\n",
                      params.get(ParamId::EqSweepHz), params.get(ParamId::EqQ));
         return 1;
     }
     params.set(ParamId::EqSweepHz, 1000.f);
-    params.set(ParamId::EqQ, 0.8f);
+    params.set(ParamId::EqQ, 1.f);
 
     StandaloneEq defaultEq;
     StandaloneEq explicitShelf(false);
@@ -57,6 +67,18 @@ int main()
                      flatGain, shelfGain, sweepGain);
         return 1;
     }
+
+    // MIDI Q endpoints agree with the DSP, including processing at Q 10.
+    midi.dispatch(3, 127, params);
+    sweep.sync(params);
+    const float narrowSweepGain = measure(sweep);
+    if (std::fabs(narrowSweepGain - std::pow(10.f, 12.f / 20.f)) > 0.02f) {
+        std::fprintf(stderr, "Unexpected sweep gain at Q 10: %f\n", narrowSweepGain);
+        return 1;
+    }
+    midi.dispatch(3, 0, params);
+    if (params.get(ParamId::EqQ) != 0.3f) return 1;
+    params.set(ParamId::EqQ, 1.f);
 
     // Inactive sweep controls cannot affect shelves, and vice versa.
     params.set(ParamId::HighShelfGain_dB, -12.f);

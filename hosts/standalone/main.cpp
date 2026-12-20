@@ -74,7 +74,7 @@ struct Args {
     bool         sweepEq              = false;
     float        eqGainDb             = 0.f;
     float        eqSweepHz            = 1000.f;
-    float        eqQ                  = 0.8f;
+    float        eqQ                  = 1.f;
     float        eqHighShelfGainDb    = 0.f;
     float        eqLowShelfGainDb     = 0.f;
     float        masterVolumeDb       = 0.f;
@@ -110,7 +110,7 @@ static void printUsage(const char* prog)
         "  --eq <type>                Post-NAM EQ: shelf or sweep  [default: shelf]\n"
         "  --eq-gain <dB>             Sweep EQ gain  [-12, +12] dB  [default: 0]\n"
         "  --eq-sweep <Hz>            Sweep EQ center frequency  [100, 2500] Hz  [1000]\n"
-        "  --eq-q <Q>                 Sweep EQ Q  [0.3, 3.0]  [default: 0.8]\n"
+        "  --eq-q <Q>                 Sweep EQ Q  [0.3, 10.0]  [default: 1.0]\n"
         "  --high-shelf-gain <dB>      High-shelf EQ gain  [-32, +12] dB  [default: 0]\n"
         "  --low-shelf-gain <dB>       Low-shelf EQ gain  [-32, +12] dB  [default: 0]\n"
         "  --master-volume <dB>        Final output level to power amp  [-60, +24] dB  [default: 0]\n"
@@ -267,7 +267,7 @@ static bool parseArgs(int argc, char** argv, Args& args)
             const bool gain = std::strcmp(key, "--eq-gain") == 0;
             const bool sweep = std::strcmp(key, "--eq-sweep") == 0;
             const float minimum = gain ? -12.f : (sweep ? 100.f : 0.3f);
-            const float maximum = gain ? 12.f : (sweep ? 2500.f : 3.f);
+            const float maximum = gain ? 12.f : (sweep ? 2500.f : 10.f);
             // Inspect IEEE-754 exponent bits: isfinite/comparisons alone can be
             // optimized away for NaN/Inf under the Release -ffast-math flags.
             const bool finite = (std::bit_cast<std::uint32_t>(value) & 0x7f800000u)
