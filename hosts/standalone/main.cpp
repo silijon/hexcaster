@@ -1,6 +1,7 @@
 #include "audio_engine.h"
 #include "alsa_audio_engine.h"
 #include "midi_input.h"
+#include "aux_audio/aux_audio_source.h"
 
 #include "hexcaster/pipeline.h"
 #include "hexcaster/gain_stage.h"
@@ -73,6 +74,14 @@ struct Args {
     float        masterVolumeDb       = 0.f;
     float        bloomDepth           = 6.f;
     float        bloomCompensation    = 0.5f;
+    std::string  auxDevice;
+    float        auxGainDb            = -30.f;
+    unsigned int auxBufferMs          = 340;
+    unsigned int auxTargetMs          = 100;
+    unsigned int auxLowWaterMs        = 50;
+    unsigned int auxHighWaterMs       = 150;
+    unsigned int auxPeriodFrames      = 480;
+    bool         auxFollowHostVolume  = true;
     int          inputChannel         = 0;
     bool         listDevices    = false;
     bool         listMidi       = false;
@@ -106,6 +115,14 @@ static void printUsage(const char* prog)
         "  --bloom-depth <dB>          Bloom max input gain reduction  [0, 24] dB  [default: 6]\n"
         "  --bloom-compensation <r>    Bloom output compensation ratio  [0, 2]  [default: 0.5]\n"
         "  --input-channel <N>         Capture channel: 0=left, 1=right  [default: 0]\n"
+        "  --aux-device <dev>          USB play-along ALSA capture device  [disabled]\n"
+        "  --aux-gain <dB>             Play-along trim  [-60, +6] dB  [default: -30]\n"
+        "  --aux-buffer-ms <ms>        Aux FIFO capacity  [default: 340]\n"
+        "  --aux-target-ms <ms>        Aux FIFO target  [default: 100]\n"
+        "  --aux-low-water-ms <ms>     Aux re-prime threshold  [default: 50]\n"
+        "  --aux-high-water-ms <ms>    Aux discard threshold  [default: 150]\n"
+        "  --aux-period <frames>        Aux capture period  [default: 480]\n"
+        "  --aux-ignore-host-volume    Ignore USB host volume/mute controls\n"
         "  --midi-device <hw:X,Y,Z>    ALSA raw MIDI input device\n"
         "  --midi-cc <cc>:<ParamName>  Map a MIDI CC to a parameter  (repeatable)\n"
         "  --list-devices              Print ALSA PCM devices and exit\n"
@@ -118,7 +135,7 @@ static void printUsage(const char* prog)
         "  BloomDepth_dB  BloomCompensation  BloomSensitivity_dB  BloomAttackMs  BloomReleaseMs\n"
         "  NoiseGateThreshold_dB  NoiseGateAttackMs  NoiseGateReleaseMs  NoiseGateHoldMs\n"
         "  HighShelfHz  HighShelfGain_dB  HighShelfBw\n"
-        "  LowShelfHz  LowShelfGain_dB  LowShelfBw  MasterVolume_dB\n"
+        "  LowShelfHz  LowShelfGain_dB  LowShelfBw  MasterVolume_dB  AuxGain_dB\n"
         "\n"
         "Examples:\n"
         "  %s --model ~/amp.nam --input-device hw:CARD=i2,DEV=0 \\\n"
@@ -256,6 +273,29 @@ static bool parseArgs(int argc, char** argv, Args& args)
         } else if (std::strcmp(key, "--input-channel") == 0) {
             const char* v = nextArg(); if (!v) return false;
             args.inputChannel = std::atoi(v);
+        } else if (std::strcmp(key, "--aux-device") == 0) {
+            const char* v = nextArg(); if (!v) return false;
+            args.auxDevice = v;
+        } else if (std::strcmp(key, "--aux-gain") == 0) {
+            const char* v = nextArg(); if (!v) return false;
+            args.auxGainDb = static_cast<float>(std::atof(v));
+        } else if (std::strcmp(key, "--aux-buffer-ms") == 0) {
+            const char* v = nextArg(); if (!v) return false;
+            args.auxBufferMs = static_cast<unsigned int>(std::atoi(v));
+        } else if (std::strcmp(key, "--aux-target-ms") == 0) {
+            const char* v = nextArg(); if (!v) return false;
+            args.auxTargetMs = static_cast<unsigned int>(std::atoi(v));
+        } else if (std::strcmp(key, "--aux-low-water-ms") == 0) {
+            const char* v = nextArg(); if (!v) return false;
+            args.auxLowWaterMs = static_cast<unsigned int>(std::atoi(v));
+        } else if (std::strcmp(key, "--aux-high-water-ms") == 0) {
+            const char* v = nextArg(); if (!v) return false;
+            args.auxHighWaterMs = static_cast<unsigned int>(std::atoi(v));
+        } else if (std::strcmp(key, "--aux-period") == 0) {
+            const char* v = nextArg(); if (!v) return false;
+            args.auxPeriodFrames = static_cast<unsigned int>(std::atoi(v));
+        } else if (std::strcmp(key, "--aux-ignore-host-volume") == 0) {
+            args.auxFollowHostVolume = false;
         } else if (std::strcmp(key, "--midi-device") == 0) {
             const char* v = nextArg(); if (!v) return false;
             args.midiDevice = v;
@@ -266,6 +306,21 @@ static bool parseArgs(int argc, char** argv, Args& args)
             args.midiMappings.push_back(mapping);
         } else {
             std::fprintf(stderr, "Unknown option: %s\n", key);
+            return false;
+        }
+    }
+    if (!args.auxDevice.empty() && args.auxDevice != "none") {
+        if (args.auxGainDb < -60.f || args.auxGainDb > 6.f) {
+            std::fprintf(stderr, "Error: --aux-gain must be between -60 and +6 dB\n");
+            return false;
+        }
+        if (args.auxLowWaterMs == 0 ||
+            args.auxLowWaterMs >= args.auxTargetMs ||
+            args.auxTargetMs >= args.auxHighWaterMs ||
+            args.auxHighWaterMs >= args.auxBufferMs ||
+            args.auxPeriodFrames == 0) {
+            std::fprintf(stderr,
+                "Error: aux buffering must satisfy 0 < low < target < high < buffer\n");
             return false;
         }
     }
@@ -354,6 +409,7 @@ int main(int argc, char** argv)
     params.set(hexcaster::ParamId::LowShelfGain_dB,       args.eqLowShelfGainDb);
     params.set(hexcaster::ParamId::BloomDepth_dB,          args.bloomDepth);
     params.set(hexcaster::ParamId::BloomCompensation,     args.bloomCompensation);
+    params.set(hexcaster::ParamId::AuxGain_dB,            args.auxGainDb);
 
     hexcaster::MidiMap midiMap;
     for (const auto& m : args.midiMappings) {
@@ -381,6 +437,7 @@ int main(int argc, char** argv)
             {"LowShelfGain_dB",       hexcaster::ParamId::LowShelfGain_dB},
             {"LowShelfBw",            hexcaster::ParamId::LowShelfBw},
             {"MasterVolume_dB",       hexcaster::ParamId::MasterVolume_dB},
+            {"AuxGain_dB",            hexcaster::ParamId::AuxGain_dB},
         };
         for (auto& e : kNames)
             if (e.id == m.paramId) { paramName = e.n; break; }
@@ -424,12 +481,15 @@ int main(int argc, char** argv)
     pipeline.addStage(&nam);            // stage 3: model calibration + amp model
     pipeline.addStage(&bloomPostGain);  // stage 4: bloom post-gain (dynamic)
     pipeline.addStage(&eq);             // stage 5: post-NAM EQ
-    pipeline.addStage(&masterVolume);   // stage 6: master volume (user)
+    // Master volume runs after the optional aux sum, outside this guitar-only
+    // pipeline, so it remains a safety control for every speaker source.
     pipeline.addController(&bloom);
     pipeline.prepare(static_cast<float>(args.sampleRate),
                      static_cast<int>(args.bufferFrames));
     bloom.prepare(static_cast<float>(args.sampleRate),
                   static_cast<int>(args.bufferFrames));
+    masterVolume.prepare(static_cast<float>(args.sampleRate),
+                         static_cast<int>(args.bufferFrames));
 
     std::fprintf(stdout, "Pipeline: %d stage(s), %d controller(s)\n",
                  pipeline.numStages(), pipeline.numControllers());
@@ -511,6 +571,32 @@ int main(int argc, char** argv)
                          static_cast<int>(engine.actualBufferFrames()));
         bloom.prepare(static_cast<float>(engine.actualSampleRate()),
                       static_cast<int>(engine.actualBufferFrames()));
+        masterVolume.prepare(static_cast<float>(engine.actualSampleRate()),
+                             static_cast<int>(engine.actualBufferFrames()));
+    }
+
+    // Optional play-along source. Its worker owns all auxiliary ALSA I/O;
+    // failure never prevents the guitar engine from running.
+    hexcaster::AuxAudioSource auxAudio;
+    hexcaster::AuxAudioSource::Config auxConfig;
+    auxConfig.device = args.auxDevice;
+    auxConfig.sampleRate = engine.actualSampleRate();
+    auxConfig.maxBlockFrames = engine.actualBufferFrames();
+    auxConfig.capturePeriodFrames = args.auxPeriodFrames;
+    auxConfig.bufferMs = args.auxBufferMs;
+    auxConfig.targetMs = args.auxTargetMs;
+    auxConfig.lowWaterMs = args.auxLowWaterMs;
+    auxConfig.highWaterMs = args.auxHighWaterMs;
+    auxConfig.initialGainDb = args.auxGainDb;
+    auxConfig.followHostVolume = args.auxFollowHostVolume;
+    if (!auxAudio.start(auxConfig)) {
+        std::fprintf(stderr,
+            "Warning: invalid auxiliary audio configuration; continuing without play-along audio.\n");
+    } else if (auxAudio.enabled()) {
+        std::fprintf(stdout,
+            "Aux audio enabled: device=%s gain=%+.1f dB buffer=%u ms target=%u ms\n",
+            args.auxDevice.c_str(), args.auxGainDb,
+            args.auxBufferMs, args.auxTargetMs);
     }
 
     // Signal level meters -- measured in the audio callback, read by TUI.
@@ -540,8 +626,12 @@ int main(int argc, char** argv)
         eq.setLowShelfHz        (params.get(hexcaster::ParamId::LowShelfHz));
         eq.setLowShelfBw        (params.get(hexcaster::ParamId::LowShelfBw));
         masterVolume.setGainDb  (params.get(hexcaster::ParamId::MasterVolume_dB));
+        auxAudio.setGainDb      (params.get(hexcaster::ParamId::AuxGain_dB));
         inputMeter.measure(buf, n);
         pipeline.process(buf, n);
+        auxAudio.mixInto(buf, n);
+        masterVolume.process(buf, n);
+        auxAudio.recordPostMasterClips(buf, n);
         outputMeter.measure(buf, n);
     });
 
@@ -603,6 +693,14 @@ int main(int argc, char** argv)
             d.effectiveInputGain   = hexcaster::effectivePreNamGainDb(
                 d.modelCalibration, d.inputGain);
             d.masterVolume         = params.get(hexcaster::ParamId::MasterVolume_dB);
+            d.auxGain              = params.get(hexcaster::ParamId::AuxGain_dB);
+            const auto auxMetrics  = auxAudio.metrics();
+            d.auxState             = static_cast<int>(auxMetrics.state);
+            d.auxOccupancy         = auxMetrics.currentOccupancy;
+            d.auxUnderruns          = auxMetrics.underruns;
+            d.auxResets             = auxMetrics.resets;
+            d.auxHostVolumeDb       = auxMetrics.hostVolumeDb;
+            d.auxHostMuted          = auxMetrics.hostMuted;
             d.bloomDetectorEnv       = bloom.getDetectorEnvelope();
             d.bloomEnvelope          = bloom.getGainEnvelope();
             d.bloomChordScore        = bloom.getChordScore();
@@ -689,6 +787,8 @@ int main(int argc, char** argv)
     // Stopping the monitor drains any remaining events and prints the run
     // summary, including the playback-restart counter that must stay at zero.
     driftMonitor.stop();
+
+    auxAudio.stop();
 
     midiInput.stop();
     midiInput.close();

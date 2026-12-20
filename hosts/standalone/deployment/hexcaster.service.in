@@ -1,8 +1,8 @@
 [Unit]
 Description=HexCaster realtime guitar DSP engine
 Documentation=https://github.com/jd/hexcaster
-Wants=sound.target systemd-udev-settle.service
-After=sound.target systemd-udev-settle.service
+Wants=sound.target systemd-udev-settle.service hexcaster-usb-gadget.service
+After=sound.target systemd-udev-settle.service hexcaster-usb-gadget.service
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
@@ -20,11 +20,13 @@ Environment=HEXCASTER_QUALITY=auto
 # docs/PI5_I2S_DMA_FAILURE.md before lowering this to 128 on a Pi 5.
 Environment=HEXCASTER_BUFFER=256
 Environment=HEXCASTER_INPUT_LEVEL_DBU=11.63
+Environment=HEXCASTER_AUX_DEVICE=hw:CARD=UAC2Gadget,DEV=0
+Environment=HEXCASTER_AUX_GAIN=-30
 Environment=HEXCASTER_EXTRA_ARGS=
 EnvironmentFile=-@CMAKE_INSTALL_FULL_SYSCONFDIR@/hexcaster/hexcaster.env
 
 ExecStartPre=/usr/bin/test -r ${HEXCASTER_MODEL}
-ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/hexcaster --model ${HEXCASTER_MODEL} --input-device ${HEXCASTER_INPUT} --output-device ${HEXCASTER_OUTPUT} --input-level-dbu ${HEXCASTER_INPUT_LEVEL_DBU} --nam-quality ${HEXCASTER_QUALITY} --buffer ${HEXCASTER_BUFFER} $HEXCASTER_EXTRA_ARGS
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/hexcaster --model ${HEXCASTER_MODEL} --input-device ${HEXCASTER_INPUT} --output-device ${HEXCASTER_OUTPUT} --input-level-dbu ${HEXCASTER_INPUT_LEVEL_DBU} --nam-quality ${HEXCASTER_QUALITY} --buffer ${HEXCASTER_BUFFER} --aux-device ${HEXCASTER_AUX_DEVICE} --aux-gain ${HEXCASTER_AUX_GAIN} $HEXCASTER_EXTRA_ARGS
 # Automatic restart stays off while the Pi 5 I2S DMA failure is under
 # investigation: each restart re-runs the I2S start path, and repeating that
 # after a fault is how the kernel oops is provoked. Re-enable only once the

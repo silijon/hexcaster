@@ -1,0 +1,171 @@
+#!/bin/sh
+set -eu
+
+GADGET_NAME=hexcaster
+CONFIGFS_ROOT=/sys/kernel/config
+GADGET_ROOT="$CONFIGFS_ROOT/usb_gadget/$GADGET_NAME"
+CONFIG_NAME=c.1
+LANGUAGE=0x409
+ENV_FILE=/etc/hexcaster/usb-gadget.env
+
+# Development defaults. A commercial product must use its assigned VID/PID.
+HEXCASTER_USB_VENDOR_ID=0x1d6b
+HEXCASTER_USB_PRODUCT_ID=0x0104
+HEXCASTER_USB_BCD_DEVICE=0x0100
+HEXCASTER_USB_SERIAL=00000001
+HEXCASTER_USB_MANUFACTURER=HexCaster
+HEXCASTER_USB_PRODUCT="HexCaster Audio + Network"
+HEXCASTER_USB_DEV_MAC=02:55:00:00:00:02
+HEXCASTER_USB_HOST_MAC=02:55:00:00:00:01
+HEXCASTER_USB_ADDRESS=10.55.0.2/24
+
+if [ -r "$ENV_FILE" ]; then
+    # This file is root-owned configuration installed for this service.
+    . "$ENV_FILE"
+fi
+
+write_value()
+{
+    value=$1
+    path=$2
+    printf '%s' "$value" > "$path"
+}
+
+unbind()
+{
+    if [ -f "$GADGET_ROOT/UDC" ]; then
+        write_value "" "$GADGET_ROOT/UDC" || true
+    fi
+}
+
+remove_owned_gadget()
+{
+    [ -d "$GADGET_ROOT" ] || return 0
+    unbind
+
+    config="$GADGET_ROOT/configs/$CONFIG_NAME"
+    if [ -L "$config/ecm.usb0" ]; then rm "$config/ecm.usb0"; fi
+    if [ -L "$config/uac2.playalong" ]; then rm "$config/uac2.playalong"; fi
+
+    rmdir "$GADGET_ROOT/functions/ecm.usb0" 2>/dev/null || true
+    rmdir "$GADGET_ROOT/functions/uac2.playalong" 2>/dev/null || true
+    rmdir "$config/strings/$LANGUAGE" 2>/dev/null || true
+    rmdir "$config" 2>/dev/null || true
+    rmdir "$GADGET_ROOT/strings/$LANGUAGE" 2>/dev/null || true
+    rmdir "$GADGET_ROOT" 2>/dev/null || true
+}
+
+case "${1:-start}" in
+    stop)
+        remove_owned_gadget
+        exit 0
+        ;;
+    start)
+        ;;
+    *)
+        echo "Usage: $0 [start|stop]" >&2
+        exit 2
+        ;;
+esac
+
+modprobe libcomposite
+modprobe usb_f_ecm
+modprobe usb_f_uac2
+
+if ! mountpoint -q "$CONFIGFS_ROOT"; then
+    mount -t configfs none "$CONFIGFS_ROOT"
+fi
+
+if grep -q '^g_ether ' /proc/modules; then
+    echo "HexCaster gadget: legacy g_ether is loaded and already owns the UDC." >&2
+    echo "Remove g_ether from the Pi boot/module configuration, retain peripheral-mode support, then reboot." >&2
+    exit 1
+fi
+
+# Do not take over a gadget owned by another service.
+for other in "$CONFIGFS_ROOT"/usb_gadget/*; do
+    [ -d "$other" ] || continue
+    [ "$other" = "$GADGET_ROOT" ] && continue
+    if [ -s "$other/UDC" ]; then
+        echo "HexCaster gadget: another configfs gadget is bound: $other" >&2
+        exit 1
+    fi
+done
+
+if [ -d "$GADGET_ROOT" ] && [ -s "$GADGET_ROOT/UDC" ]; then
+    ip link set usb0 up 2>/dev/null || true
+    ip address replace "$HEXCASTER_USB_ADDRESS" dev usb0 2>/dev/null || true
+    exit 0
+fi
+
+# Remove only an incomplete gadget with our exact owned name.
+remove_owned_gadget
+mkdir -p "$GADGET_ROOT"
+
+write_value "$HEXCASTER_USB_VENDOR_ID" "$GADGET_ROOT/idVendor"
+write_value "$HEXCASTER_USB_PRODUCT_ID" "$GADGET_ROOT/idProduct"
+write_value "$HEXCASTER_USB_BCD_DEVICE" "$GADGET_ROOT/bcdDevice"
+write_value 0x0200 "$GADGET_ROOT/bcdUSB"
+# USB composite/IAD class tuple.
+write_value 0xef "$GADGET_ROOT/bDeviceClass"
+write_value 0x02 "$GADGET_ROOT/bDeviceSubClass"
+write_value 0x01 "$GADGET_ROOT/bDeviceProtocol"
+
+mkdir -p "$GADGET_ROOT/strings/$LANGUAGE"
+write_value "$HEXCASTER_USB_SERIAL" "$GADGET_ROOT/strings/$LANGUAGE/serialnumber"
+write_value "$HEXCASTER_USB_MANUFACTURER" "$GADGET_ROOT/strings/$LANGUAGE/manufacturer"
+write_value "$HEXCASTER_USB_PRODUCT" "$GADGET_ROOT/strings/$LANGUAGE/product"
+
+config="$GADGET_ROOT/configs/$CONFIG_NAME"
+mkdir -p "$config/strings/$LANGUAGE"
+write_value "HexCaster ECM + UAC2" "$config/strings/$LANGUAGE/configuration"
+write_value 250 "$config/MaxPower"
+
+ecm="$GADGET_ROOT/functions/ecm.usb0"
+mkdir -p "$ecm"
+write_value usb0 "$ecm/ifname"
+write_value "$HEXCASTER_USB_DEV_MAC" "$ecm/dev_addr"
+write_value "$HEXCASTER_USB_HOST_MAC" "$ecm/host_addr"
+
+uac="$GADGET_ROOT/functions/uac2.playalong"
+mkdir -p "$uac"
+# Linux gadget terminology: USB host playback is gadget-side ALSA capture.
+write_value 0 "$uac/p_chmask"
+write_value 3 "$uac/c_chmask"
+write_value 48000 "$uac/c_srate"
+write_value 2 "$uac/c_ssize"
+write_value async "$uac/c_sync"
+write_value 8 "$uac/req_number"
+write_value 1 "$uac/c_mute_present"
+write_value 1 "$uac/c_volume_present"
+write_value -15360 "$uac/c_volume_min"  # -60 dB in 1/256 dB units
+write_value 0 "$uac/c_volume_max"
+write_value 256 "$uac/c_volume_res"     # 1 dB steps
+write_value "HexCaster Play-Along" "$uac/function_name"
+
+ln -s ../../functions/ecm.usb0 "$config/ecm.usb0"
+ln -s ../../functions/uac2.playalong "$config/uac2.playalong"
+
+set -- /sys/class/udc/*
+if [ ! -e "$1" ]; then
+    echo "HexCaster gadget: no USB Device Controller found under /sys/class/udc" >&2
+    remove_owned_gadget
+    exit 1
+fi
+write_value "$(basename "$1")" "$GADGET_ROOT/UDC"
+
+# The link exists before a host connects; assign the maintenance address here
+# while preserving the established usb0/10.55.0.2 behavior.
+attempt=0
+while [ ! -e /sys/class/net/usb0 ] && [ "$attempt" -lt 20 ]; do
+    sleep 0.1
+    attempt=$((attempt + 1))
+done
+if [ -e /sys/class/net/usb0 ]; then
+    ip link set usb0 up
+    ip address replace "$HEXCASTER_USB_ADDRESS" dev usb0
+else
+    echo "HexCaster gadget: warning: usb0 was not created" >&2
+fi
+
+echo "HexCaster composite gadget bound: ECM usb0 + UAC2 stereo 48 kHz input"

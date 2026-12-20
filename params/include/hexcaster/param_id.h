@@ -52,6 +52,9 @@ enum class ParamId : uint32_t {
     LowShelfGain_dB       = 84,  // Low-shelf boost/cut [-32, +12] dB
     LowShelfBw            = 85,  // Low-shelf bandwidth (octaves) [0.1, 4.0]
 
+    // --- Standalone auxiliary/play-along input ---
+    AuxGain_dB            = 90,  // USB play-along trim [-60, +6] dB
+
     kCount              // Always last
 };
 
@@ -86,6 +89,7 @@ inline bool paramIdFromName(std::string_view name, ParamId& out)
         { "LowShelfHz",             ParamId::LowShelfHz             },
         { "LowShelfGain_dB",        ParamId::LowShelfGain_dB        },
         { "LowShelfBw",             ParamId::LowShelfBw             },
+        { "AuxGain_dB",             ParamId::AuxGain_dB             },
     };
     for (auto& e : kTable) {
         if (e.name == name) { out = e.id; return true; }

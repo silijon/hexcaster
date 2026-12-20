@@ -29,6 +29,20 @@ target_include_directories(hexcaster_engine_stats_tests
 target_link_libraries(hexcaster_engine_stats_tests PRIVATE Threads::Threads)
 add_test(NAME engine_stats COMMAND hexcaster_engine_stats_tests)
 
+if(HEXCASTER_BUILD_STANDALONE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_package(ALSA REQUIRED)
+  add_executable(hexcaster_aux_audio_tests
+    test_aux_audio.cpp
+    ${CMAKE_SOURCE_DIR}/hosts/standalone/aux_audio/aux_audio_mixer.cpp
+    ${CMAKE_SOURCE_DIR}/hosts/standalone/aux_audio/aux_audio_source.cpp
+  )
+  target_include_directories(hexcaster_aux_audio_tests
+    PRIVATE ${CMAKE_SOURCE_DIR}/hosts/standalone)
+  target_link_libraries(hexcaster_aux_audio_tests
+    PRIVATE ALSA::ALSA Threads::Threads)
+  add_test(NAME aux_audio COMMAND hexcaster_aux_audio_tests)
+endif()
+
 add_executable(hexcaster_nam_a2_tests test_nam_a2.cpp)
 target_link_libraries(hexcaster_nam_a2_tests PRIVATE hexcaster_components)
 

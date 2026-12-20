@@ -50,6 +50,10 @@ ParamRegistry::kParamInfo = []() {
     info[idx(ParamId::LowShelfGain_dB)]  = {    0.f,  -32.f,     12.f };
     info[idx(ParamId::LowShelfBw)]       = {    1.5f,   0.1f,     4.f };
 
+    // Play-along audio starts deliberately quiet. Host volume is applied by
+    // the standalone auxiliary source in addition to this user trim.
+    info[idx(ParamId::AuxGain_dB)]       = {  -30.f,  -60.f,      6.f };
+
     return info;
 }();
 

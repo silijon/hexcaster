@@ -319,6 +319,103 @@ systemctl status hexcaster
 journalctl -u hexcaster -f
 ```
 
+### Enable USB play-along audio on the Pi
+
+The standalone daemon can mix stereo USB Audio Class 2 playback from a phone,
+tablet, or computer with the processed guitar. The daemon remains the only
+writer to the Amp100; USB capture, hotplug and buffering run on an isolated
+worker thread.
+
+Before the first installation, identify the mechanism currently creating the
+Ethernet-only gadget:
+
+```sh
+cat /boot/firmware/config.txt
+cat /boot/firmware/cmdline.txt
+lsmod | grep -E 'dwc2|g_ether|libcomposite|usb_f_'
+systemctl list-unit-files | grep -Ei 'gadget|usb'
+ls -la /sys/kernel/config/usb_gadget
+ls /sys/class/udc
+```
+
+If `g_ether` is loaded by `cmdline.txt`, `/etc/modules`, or a modules-load
+file, remove only `g_ether` from that configuration. Retain the Pi's USB
+peripheral/device-mode configuration. The HexCaster configfs service refuses
+to race an existing gadget owner.
+
+Install the branch and create local configuration files:
+
+```sh
+cmake --build build-pi --parallel "$(nproc)"
+ctest --test-dir build-pi --output-on-failure
+sudo cmake --build build-pi --target install-pi
+
+sudo cp -n /etc/hexcaster/usb-gadget.env.example \
+  /etc/hexcaster/usb-gadget.env
+sudo cp -n /etc/hexcaster/hexcaster.env.example \
+  /etc/hexcaster/hexcaster.env
+sudo editor /etc/hexcaster/hexcaster.env
+sudo editor /etc/hexcaster/usb-gadget.env
+sudo reboot
+```
+
+The default daemon settings enable the gadget-side ALSA capture device at a
+deliberately quiet `-30 dB` aux trim:
+
+```sh
+HEXCASTER_AUX_DEVICE=hw:CARD=UAC2Gadget,DEV=0
+HEXCASTER_AUX_GAIN=-30
+```
+
+Set `HEXCASTER_AUX_DEVICE=none` to disable play-along capture while leaving the
+USB composite gadget and maintenance network available.
+
+After reboot, verify all three paths:
+
+```sh
+systemctl status hexcaster-usb-gadget hexcaster --no-pager
+ip address show usb0
+arecord -l
+journalctl -u hexcaster-usb-gadget -u hexcaster -b --no-pager
+```
+
+Expected results:
+
+- `usb0` has `10.55.0.2/24` and existing maintenance access still works.
+- `arecord -l` lists `UAC2Gadget` as a stereo capture PCM.
+- HexCaster logs `Aux audio enabled` and then `Aux audio: opened ...`.
+- The periodic `[aux]` line reports FIFO occupancy and correction counters.
+
+The gadget defaults use Linux Foundation development VID/PID values. Replace
+them with assigned IDs in `/etc/hexcaster/usb-gadget.env` before distributing
+the hardware as a product.
+
+### Use play-along audio safely
+
+1. Turn HexCaster Master Volume down.
+2. Leave `HEXCASTER_AUX_GAIN=-30` for the first test.
+3. Turn the phone/tablet media volume to minimum.
+4. Connect it to HexCaster's USB device-mode port with a data-capable cable or
+   adapter.
+5. Select **HexCaster Audio + Network** as the device's audio output if it is
+   not selected automatically.
+6. Start a backing track, then raise the phone volume and HexCaster Master
+   Volume gradually.
+7. Adjust `AuxGain_dB` or `HEXCASTER_AUX_GAIN` for the desired guitar/backing
+   balance.
+
+The shared Master Volume is deliberately applied after guitar and aux are
+summed, so it is the final level control for both sources. The USB gadget also
+exposes host volume and mute controls. The aux worker reads those controls and
+applies them to the incoming PCM, so phone volume buttons should control only
+the backing track on hosts that use the UAC2 feature controls. Hosts that apply
+volume directly to their PCM stream are also handled normally. The HexCaster
+Master controls the combined speaker level.
+
+Do not begin the first test with the phone, aux trim and Master Volume all at
+maximum. The final PCM conversion prevents numeric wrap, but simultaneous loud
+guitar and backing audio can still hard-clip.
+
 To run the daemon manually on the Pi, stop the service first so it releases the
 ALSA devices, then use the same arguments recorded in the unit/environment:
 

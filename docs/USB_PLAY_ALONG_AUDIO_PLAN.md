@@ -1,4 +1,11 @@
-# USB Play-Along Audio Implementation Plan
+# USB Play-Along Audio Design and Implementation
+
+## Implementation status
+
+This design is implemented on the `play-a-long-audio` branch. The document
+retains the original phased rationale, but descriptions of runtime behavior
+and configuration below reflect the implemented system. Pi hardware validation
+and staged rollout remain required before this work is merged to `master`.
 
 ## Purpose
 
@@ -58,6 +65,9 @@ Bloom pre-gain
 NAM
 Bloom post-gain
 ShelfEQ
+    |
+    +<-- auxiliary mono stream
+    |
 MasterVolume
     |
     v
@@ -69,8 +79,9 @@ HiFiBerry Amp100 ALSA playback
 
 The relevant symbols and files are:
 
-- `main()` in `hosts/standalone/main.cpp` builds and prepares the seven-stage
-  `hexcaster::Pipeline`.
+- `main()` in `hosts/standalone/main.cpp` builds and prepares the six-stage
+  guitar-only `hexcaster::Pipeline`, then applies the shared `MasterVolume`
+  after the auxiliary sum.
 - `hexcaster::AlsaAudioEngine::run()` in
   `hosts/standalone/alsa_audio_engine.cpp` performs the synchronous capture,
   process, and playback loop.
@@ -102,11 +113,12 @@ Important behavior that must not regress:
 - The Pi 5 DMA constraints documented in `docs/PI5_I2S_DMA_FAILURE.md` remain
   fully applicable.
 
-### Current USB gadget state
+### Pre-implementation USB gadget state
 
-Repository searches find no configfs, `usb0`, `g_ether`, ECM, NCM, RNDIS, or
-UAC2 setup. The current Ethernet gadget is therefore configured outside this
-repository, likely through one of:
+Before this branch, repository searches found no configfs, `usb0`, `g_ether`,
+ECM, NCM, RNDIS, or UAC2 setup. This branch adds the composite gadget service,
+but the Pi's prior Ethernet gadget owner is still machine configuration that
+must be identified before installation. It is likely one of:
 
 - `/boot/firmware/cmdline.txt` module loading;
 - `/boot/firmware/config.txt` plus a legacy gadget module;
@@ -184,24 +196,25 @@ processed mono guitar ---------------------------------+
                                                   Amp100 output
 ```
 
-The only realtime integration should be in the standalone callback in
-`hosts/standalone/main.cpp`, after the guitar pipeline:
+The only realtime integration is in the standalone callback in
+`hosts/standalone/main.cpp`, after the guitar-only pipeline and before the
+shared master-volume safety control:
 
 ```cpp
 pipeline.process(buffer, frameCount);
 auxAudio.mixInto(buffer, frameCount);
+masterVolume.process(buffer, frameCount);
+auxAudio.recordPostMasterClips(buffer, frameCount);
 outputMeter.measure(buffer, frameCount);
 ```
 
 This puts USB audio after guitar input calibration, Bloom, NAM, post-NAM EQ,
-and the existing guitar master volume. It cannot enter any guitar-specific
-processing.
-
-The smallest-diff design means `MasterVolume_dB` continues to control the
-guitar stream and the auxiliary stream has its own gain. Making Master Volume
-a shared post-mix control would require splitting or restructuring the proven
-pipeline and is intentionally deferred unless that behavior is explicitly
-required later.
+and all other guitar-specific processing. `MasterVolume_dB` was moved out of
+the guitar-only `Pipeline` and runs immediately after the sum, so it remains a
+single physical-speaker safety control for guitar and play-along audio. The aux
+stream also has its own conservative, smoothed gain. This is the one deliberate
+DSP graph-boundary change required by safe operation; no DSP stage itself was
+refactored.
 
 ## Change inventory
 
@@ -235,7 +248,7 @@ clock domain to the guitar thread.
 | `tests/CMakeLists.txt` | Add aux ring/state tests |
 | `README.md` | Provisioning, operation, diagnostics, and rollback instructions |
 
-Phase 4 may also add `AuxGain_dB` to:
+The implementation also adds `AuxGain_dB` to:
 
 - `params/include/hexcaster/param_id.h`;
 - `params/src/param_registry.cpp`; and
@@ -352,7 +365,7 @@ avoids the potential 6 dB increase of a naive sum.
 Recommended initial aux gain behavior:
 
 ```text
-Default:    -12 dB
+Default:    -30 dB
 Range:      -60 to +6 dB
 Mute:       exact linear gain 0
 Smoothing:  approximately 10-20 ms
@@ -439,7 +452,8 @@ The setup script should:
 6. Create UAC2 using the `c_*` settings above.
 7. Link both functions into the same configuration.
 8. Bind the completed gadget once to the selected UDC.
-9. Log the resulting network interface and ALSA card.
+9. Log successful composite binding; verify the resulting ALSA card during
+   deployment.
 10. Be idempotent when called repeatedly.
 
 Verify these kernel facilities on the deployed Pi:
@@ -472,9 +486,11 @@ Pi:    10.55.0.2/24
 Host:  10.55.0.1/24
 ```
 
-The existing NetworkManager profile should remain responsible for IP
-configuration and should bind to the stable `usb0` name or device MAC. The
-gadget script should not duplicate that responsibility.
+The installed gadget script assigns `10.55.0.2/24` directly after creating
+`usb0`, making the maintenance address available without coupling gadget
+creation to NetworkManager. If the Pi already has a NetworkManager profile for
+the same stable `usb0` name or device MAC, it may retain the same address; the
+idempotent `ip address replace` operation does not create a duplicate address.
 
 ### Pi discovery commands
 
@@ -527,23 +543,24 @@ Proposed initial CLI options:
 
 ```text
 --aux-device <ALSA-name>     absent or "none" means disabled
---aux-gain <dB>              default -12
+--aux-gain <dB>              default -30
 --aux-buffer-ms <ms>         default approximately 340
 --aux-target-ms <ms>         default 100
 --aux-low-water-ms <ms>      default 50
 --aux-high-water-ms <ms>     default 150
 ```
 
-Initially these may be supplied through the existing
-`HEXCASTER_EXTRA_ARGS`, minimizing changes to the production service. Startup
-validation must require:
+These are first-class CLI options. The installed service supplies
+`--aux-device` and `--aux-gain` through `HEXCASTER_AUX_DEVICE` and
+`HEXCASTER_AUX_GAIN`; the remaining tuning options can be supplied through
+`HEXCASTER_EXTRA_ARGS`. Startup validation requires:
 
 ```text
 0 < low watermark < target < high watermark < capacity
 ```
 
-Phase 4 can add a first-class `AuxGain_dB` parameter and explicit environment
-variables after the transport is proven.
+`AuxGain_dB` is a first-class parameter with a range of -60 to +6 dB and a
+default of -30 dB. No Teensy CC is assigned automatically.
 
 ## Metrics and logging
 
@@ -686,14 +703,14 @@ Verification:
 
 Goal: expose a smooth independent aux level and complete diagnostics.
 
-Work:
+Implemented work:
 
-- optionally add `AuxGain_dB` to `ParamRegistry`;
+- add `AuxGain_dB` to `ParamRegistry`;
 - expose it through existing parameter and MIDI-name mechanisms without
   assigning a Teensy control;
 - convert the control value to a linear target off the audio thread;
 - add gain smoothing and exact mute; and
-- add TUI status if useful.
+- add TUI state, fill, underrun, and reset status.
 
 Verification:
 
@@ -704,24 +721,25 @@ Verification:
 
 ## Scope estimate
 
-Expected implementation size:
+Implemented scope:
 
-- four new C++ aux files;
-- two new gadget deployment files;
+- five new C++ aux files;
+- three new gadget deployment files;
 - one new unit-test file;
 - documentation changes; and
-- approximately 700-1,100 new lines, mostly isolated from existing code.
+- isolated additions under `hosts/standalone/aux_audio/`.
 
-Expected changes to existing code:
+Existing-code changes are limited to:
 
-- `main.cpp`: approximately 40-80 lines;
-- standalone CMake: approximately 10-25 lines;
-- service/environment templates: approximately 5-15 lines; and
-- optional Phase 4 parameter changes: approximately 20-40 lines.
+- `main.cpp`: lifecycle, configuration, and the narrow final mix point;
+- standalone CMake and service/environment templates;
+- TUI diagnostics; and
+- the `AuxGain_dB` parameter registration.
 
 No substantial modification of an existing DSP or ALSA module is expected.
-No existing refactor is required. The possible future change that would make
-Master Volume a shared post-mix control is explicitly deferred.
+No existing DSP or ALSA implementation was refactored. Master Volume is now a
+shared post-mix control, requiring only its relocation from the stage list to
+the callback immediately after the aux sum.
 
 ## Rollback
 

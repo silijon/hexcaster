@@ -10,6 +10,8 @@ set(STANDALONE_SOURCES
   main.cpp
   alsa_audio_engine.cpp
   midi_input.cpp
+  aux_audio/aux_audio_mixer.cpp
+  aux_audio/aux_audio_source.cpp
 )
 
 # TUI sources -- only compiled when HEXCASTER_BUILD_TUI is ON
@@ -62,6 +64,11 @@ configure_file(
   ${CMAKE_CURRENT_BINARY_DIR}/hexcaster.service
   @ONLY
 )
+configure_file(
+  ${CMAKE_CURRENT_SOURCE_DIR}/deployment/hexcaster-usb-gadget.service.in
+  ${CMAKE_CURRENT_BINARY_DIR}/hexcaster-usb-gadget.service
+  @ONLY
+)
 
 install(TARGETS hexcaster_standalone
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
@@ -71,12 +78,24 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/hexcaster.service
   DESTINATION ${HEXCASTER_SYSTEMD_UNIT_DIR}
   COMPONENT hexcaster-runtime
 )
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/hexcaster-usb-gadget.service
+  DESTINATION ${HEXCASTER_SYSTEMD_UNIT_DIR}
+  COMPONENT hexcaster-runtime
+)
+install(PROGRAMS deployment/hexcaster-usb-gadget
+  DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/hexcaster
+  COMPONENT hexcaster-runtime
+)
 install(FILES deployment/hexcaster.sysusers
   DESTINATION lib/sysusers.d
   RENAME hexcaster.conf
   COMPONENT hexcaster-runtime
 )
 install(FILES deployment/hexcaster.env.example
+  DESTINATION ${CMAKE_INSTALL_FULL_SYSCONFDIR}/hexcaster
+  COMPONENT hexcaster-runtime
+)
+install(FILES deployment/usb-gadget.env.example
   DESTINATION ${CMAKE_INSTALL_FULL_SYSCONFDIR}/hexcaster
   COMPONENT hexcaster-runtime
 )
@@ -92,8 +111,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             ${CMAKE_CURRENT_SOURCE_DIR}/deployment/hexcaster.sysusers
     COMMAND systemctl daemon-reload
     COMMAND systemctl enable hexcaster.service
+    COMMAND systemctl enable hexcaster-usb-gadget.service
     COMMAND ${CMAKE_COMMAND} -E echo
-            "HexCaster installed and enabled. Configure ${CMAKE_INSTALL_FULL_SYSCONFDIR}/hexcaster/hexcaster.env, install a model, then run: systemctl start hexcaster"
+            "HexCaster installed and enabled. Configure ${CMAKE_INSTALL_FULL_SYSCONFDIR}/hexcaster/hexcaster.env and usb-gadget.env, install a model, then reboot."
     DEPENDS hexcaster_standalone
     USES_TERMINAL
     COMMENT "Installing and enabling the HexCaster Pi system service"

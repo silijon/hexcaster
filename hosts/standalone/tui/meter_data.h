@@ -31,6 +31,13 @@ struct MeterData {
     float modelCalibration   = 0.f; // dB, automatic NAM input adjustment
     float effectiveInputGain = 0.f; // dB, calibration + user trim
     float masterVolume       = 0.f; // dB
+    float auxGain            = -60.f; // dB, play-along user trim
+    int   auxState           = 0;     // AuxAudioState as int
+    unsigned long long auxOccupancy = 0;
+    unsigned long long auxUnderruns = 0;
+    unsigned long long auxResets = 0;
+    float auxHostVolumeDb    = 0.f;
+    bool  auxHostMuted       = false;
 
     float bloomDetectorEnv     = 0.f;   // [0, 1] fast audio detector (observation atomic)
     float bloomEnvelope        = 0.f;   // [0, 1] gain envelope -- drives pre/post gains

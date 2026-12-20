@@ -1,0 +1,17 @@
+[Unit]
+Description=HexCaster composite USB Ethernet and play-along audio gadget
+Documentation=https://github.com/jd/hexcaster
+Wants=sys-kernel-config.mount
+After=sys-kernel-config.mount systemd-modules-load.service
+Before=network-pre.target hexcaster.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@CMAKE_INSTALL_FULL_LIBEXECDIR@/hexcaster/hexcaster-usb-gadget start
+ExecStop=@CMAKE_INSTALL_FULL_LIBEXECDIR@/hexcaster/hexcaster-usb-gadget stop
+TimeoutStartSec=15
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

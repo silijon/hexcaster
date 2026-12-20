@@ -41,7 +41,8 @@ bool MidiMap::dispatch(uint8_t ccNumber, uint8_t value, ParamRegistry& registry)
     const bool centeredAtDefault =
         id == ParamId::InputGain_dB ||
         id == ParamId::HighShelfGain_dB ||
-        id == ParamId::LowShelfGain_dB;
+        id == ParamId::LowShelfGain_dB ||
+        id == ParamId::AuxGain_dB;
     float paramValue;
     if (id == ParamId::BloomAttackMs || id == ParamId::BloomReleaseMs) {
         // Smooth logarithmic response over two decades: 0.1..10 ms.
