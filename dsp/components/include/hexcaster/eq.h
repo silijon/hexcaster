@@ -14,7 +14,7 @@ namespace hexcaster {
  *
  * Parameters:
  *   gainDb   -- boost/cut in dB at the center frequency.  [-12, +12], default 0
- *   sweepHz  -- center frequency of the bell filter.       [300, 2500] Hz, default 1000
+ *   sweepHz  -- center frequency of the bell filter.       [100, 2500] Hz, default 1000
  *   q        -- bandwidth (Q factor). Higher Q = narrower bell. [0.3, 3.0], default 0.8
  *
  * Implementation:
@@ -39,7 +39,7 @@ public:
 
     // Control thread setters (atomic -- safe to call any time)
     void setGainDb (float db);   // clamped to [-12, +12]
-    void setSweepHz(float hz);   // clamped to [300, 2500]
+    void setSweepHz(float hz);   // clamped to [100, 2500]
     void setQ      (float q);    // clamped to [0.3, 3.0]
 
     float getGainDb()  const;

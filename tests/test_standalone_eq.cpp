@@ -79,5 +79,24 @@ int main()
         std::fprintf(stderr, "Unexpected sweep cut gain: %f\n", cutSweepGain);
         return 1;
     }
+    // MIDI CC zero reaches 100 Hz in both the registry and actual DSP.
+    midi.dispatch(2, 0, params);
+    midi.dispatch(1, 127, params);
+    if (params.get(ParamId::EqSweepHz) != 100.f) {
+        std::fprintf(stderr, "MIDI sweep minimum must be 100 Hz\n");
+        return 1;
+    }
+    sweep.sync(params);
+    const float lowSweepGain = measure(sweep, 100.f);
+    if (std::fabs(lowSweepGain - std::pow(10.f, 12.f / 20.f)) > 0.05f) {
+        std::fprintf(stderr, "Unexpected sweep gain at 100 Hz: %f\n", lowSweepGain);
+        return 1;
+    }
+    MidSweepEQ clamped;
+    clamped.setSweepHz(99.f);
+    if (clamped.getSweepHz() != 100.f) {
+        std::fprintf(stderr, "DSP sweep minimum must clamp to 100 Hz\n");
+        return 1;
+    }
     return 0;
 }

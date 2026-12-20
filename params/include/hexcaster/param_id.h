@@ -38,7 +38,7 @@ enum class ParamId : uint32_t {
 
     // --- Mid-Sweep EQ ---
     EqGain_dB             = 60,  // Peaking filter boost/cut [-12, +12] dB
-    EqSweepHz             = 61,  // Center frequency [300, 2500] Hz
+    EqSweepHz             = 61,  // Center frequency [100, 2500] Hz
     EqQ                   = 62,  // Bandwidth (Q factor) [0.3, 3.0], default 0.8
 
     // --- Master Volume ---

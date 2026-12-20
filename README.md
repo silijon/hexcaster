@@ -210,7 +210,7 @@ Add `--tui` when the TUI was enabled. Device and complete CLI discovery:
 Select the post-NAM EQ at startup with `--eq shelf` (the default) or
 `--eq sweep`. Shelf mode uses `--low-shelf-gain` and `--high-shelf-gain`
 (each −32 to +12 dB). Sweep mode uses `--eq-gain` (−12 to +12 dB),
-`--eq-sweep` (300–2500 Hz), and `--eq-q` (0.3–3.0). Sweep defaults are
+`--eq-sweep` (100–2500 Hz), and `--eq-q` (0.3–3.0). Sweep defaults are
 0 dB, 1000 Hz, and Q 0.8. Only the selected EQ processes audio; settings
 for the other EQ have no effect. The selection is fixed until restart.
 The terminal UI shows controls for the selected EQ. MIDI mappings can use

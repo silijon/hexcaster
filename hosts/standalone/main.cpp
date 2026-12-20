@@ -109,7 +109,7 @@ static void printUsage(const char* prog)
         "  --gate-threshold <dB>       Noise gate threshold  [-80, 0] dB  [default: -60]\n"
         "  --eq <type>                Post-NAM EQ: shelf or sweep  [default: shelf]\n"
         "  --eq-gain <dB>             Sweep EQ gain  [-12, +12] dB  [default: 0]\n"
-        "  --eq-sweep <Hz>            Sweep EQ center frequency  [300, 2500] Hz  [1000]\n"
+        "  --eq-sweep <Hz>            Sweep EQ center frequency  [100, 2500] Hz  [1000]\n"
         "  --eq-q <Q>                 Sweep EQ Q  [0.3, 3.0]  [default: 0.8]\n"
         "  --high-shelf-gain <dB>      High-shelf EQ gain  [-32, +12] dB  [default: 0]\n"
         "  --low-shelf-gain <dB>       Low-shelf EQ gain  [-32, +12] dB  [default: 0]\n"
@@ -266,7 +266,7 @@ static bool parseArgs(int argc, char** argv, Args& args)
             const float value = std::strtof(v, &end);
             const bool gain = std::strcmp(key, "--eq-gain") == 0;
             const bool sweep = std::strcmp(key, "--eq-sweep") == 0;
-            const float minimum = gain ? -12.f : (sweep ? 300.f : 0.3f);
+            const float minimum = gain ? -12.f : (sweep ? 100.f : 0.3f);
             const float maximum = gain ? 12.f : (sweep ? 2500.f : 3.f);
             // Inspect IEEE-754 exponent bits: isfinite/comparisons alone can be
             // optimized away for NaN/Inf under the Release -ffast-math flags.
