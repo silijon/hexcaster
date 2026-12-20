@@ -23,11 +23,13 @@ namespace hexcaster::tui {
 Tui::Tui(std::function<MeterData()>  snapshotFn,
          ParamRegistry&              registry,
          const MidiMap&              midiMap,
-         std::atomic<bool>&          quitFlag)
+         std::atomic<bool>&          quitFlag,
+         bool                        sweepEq)
     : snapshotFn_(std::move(snapshotFn))
     , registry_(registry)
     , midiMap_(midiMap)
     , quitFlag_(quitFlag)
+    , sweepEq_(sweepEq)
     , screen_(ftxui::ScreenInteractive::Fullscreen())
 {
     buildScreenDefs();
@@ -72,7 +74,7 @@ void Tui::buildScreenDefs()
     {
         ScreenDef s;
         s.name = "EQ";
-        s.meters = buildEqScreenMeters();
+        s.meters = buildEqScreenMeters(sweepEq_);
         screens_.push_back(std::move(s));
     }
 
@@ -234,7 +236,7 @@ ftxui::Element Tui::renderCurrentScreen()
         case 0: return renderMainScreen(snapshot_, currentMeters(), selectedMeter_,
                                         registry_, midiMap_);
         case 1: return renderEqScreen(snapshot_, currentMeters(), selectedMeter_,
-                                      registry_, midiMap_);
+                                      registry_, midiMap_, sweepEq_);
         case 2: return renderBloomScreen(snapshot_, currentMeters(), selectedMeter_,
                                          registry_, midiMap_);
         default: return ftxui::text("unknown screen");

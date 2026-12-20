@@ -10,15 +10,16 @@
 namespace hexcaster::tui {
 
 /**
- * EQ screen: mid-sweep EQ gain, center frequency, and Q factor.
+ * EQ screen: controls for the EQ selected at startup.
  */
 
-std::vector<MeterDesc> buildEqScreenMeters();
+std::vector<MeterDesc> buildEqScreenMeters(bool sweepEq);
 
 ftxui::Element renderEqScreen(const MeterData&              data,
                               const std::vector<MeterDesc>& meters,
                               int                           selectedIdx,
                               const ParamRegistry&          registry,
-                              const MidiMap&                midiMap);
+                              const MidiMap&                midiMap,
+                              bool                          sweepEq);
 
 } // namespace hexcaster::tui

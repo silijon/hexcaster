@@ -37,3 +37,17 @@ add_test(NAME nam_a2
     ${neuralaudio_SOURCE_DIR}/Utils/Models/BossWN-a2.nam
     ${neuralaudio_SOURCE_DIR}/Utils/Models/BossWN-standard.nam
 )
+
+add_executable(hexcaster_standalone_eq_tests test_standalone_eq.cpp)
+target_include_directories(hexcaster_standalone_eq_tests
+  PRIVATE ${CMAKE_SOURCE_DIR}/hosts/standalone)
+target_link_libraries(hexcaster_standalone_eq_tests
+  PRIVATE hexcaster_components hexcaster_params)
+add_test(NAME standalone_eq COMMAND hexcaster_standalone_eq_tests)
+
+if(TARGET hexcaster_standalone)
+  add_test(NAME standalone_cli
+    COMMAND ${CMAKE_COMMAND}
+      -DHEXCASTER=$<TARGET_FILE:hexcaster_standalone>
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/test_standalone_cli.cmake)
+endif()

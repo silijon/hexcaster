@@ -1,6 +1,7 @@
 #include "audio_engine.h"
 #include "alsa_audio_engine.h"
 #include "midi_input.h"
+#include "standalone_eq.h"
 
 #include "hexcaster/pipeline.h"
 #include "hexcaster/gain_stage.h"
@@ -23,6 +24,8 @@
 #include "drift_monitor.h"
 
 #include <atomic>
+#include <bit>
+#include <cstdint>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -68,6 +71,10 @@ struct Args {
     float        gainDb                = 0.f;
     float        inputLevelDBu         = hexcaster::kDefaultInterfaceInputLevelDBu;
     float        gateThresholdDb      = -60.f;
+    bool         sweepEq              = false;
+    float        eqGainDb             = 0.f;
+    float        eqSweepHz            = 1000.f;
+    float        eqQ                  = 0.8f;
     float        eqHighShelfGainDb    = 0.f;
     float        eqLowShelfGainDb     = 0.f;
     float        masterVolumeDb       = 0.f;
@@ -100,6 +107,10 @@ static void printUsage(const char* prog)
         "  --gain <dB>                 Initial model-relative input trim  [-12, +12] dB  [0]\n"
         "  --input-level-dbu <dBu>     Capture-interface level at 0 dBFS  [default: 11.63]\n"
         "  --gate-threshold <dB>       Noise gate threshold  [-80, 0] dB  [default: -60]\n"
+        "  --eq <type>                Post-NAM EQ: shelf or sweep  [default: shelf]\n"
+        "  --eq-gain <dB>             Sweep EQ gain  [-12, +12] dB  [default: 0]\n"
+        "  --eq-sweep <Hz>            Sweep EQ center frequency  [300, 2500] Hz  [1000]\n"
+        "  --eq-q <Q>                 Sweep EQ Q  [0.3, 3.0]  [default: 0.8]\n"
         "  --high-shelf-gain <dB>      High-shelf EQ gain  [-32, +12] dB  [default: 0]\n"
         "  --low-shelf-gain <dB>       Low-shelf EQ gain  [-32, +12] dB  [default: 0]\n"
         "  --master-volume <dB>        Final output level to power amp  [-60, +24] dB  [default: 0]\n"
@@ -117,6 +128,7 @@ static void printUsage(const char* prog)
         "  InputGain_dB         BloomBasePre_dB    BloomBasePost_dB\n"
         "  BloomDepth_dB  BloomCompensation  BloomSensitivity_dB  BloomAttackMs  BloomReleaseMs\n"
         "  NoiseGateThreshold_dB  NoiseGateAttackMs  NoiseGateReleaseMs  NoiseGateHoldMs\n"
+        "  EqGain_dB  EqSweepHz  EqQ (active with --eq sweep)\n"
         "  HighShelfHz  HighShelfGain_dB  HighShelfBw\n"
         "  LowShelfHz  LowShelfGain_dB  LowShelfBw  MasterVolume_dB\n"
         "\n"
@@ -238,6 +250,36 @@ static bool parseArgs(int argc, char** argv, Args& args)
         } else if (std::strcmp(key, "--gate-threshold") == 0) {
             const char* v = nextArg(); if (!v) return false;
             args.gateThresholdDb = static_cast<float>(std::atof(v));
+        } else if (std::strcmp(key, "--eq") == 0) {
+            const char* v = nextArg(); if (!v) return false;
+            if (std::strcmp(v, "shelf") == 0) args.sweepEq = false;
+            else if (std::strcmp(v, "sweep") == 0) args.sweepEq = true;
+            else {
+                std::fprintf(stderr, "Error: --eq must be shelf or sweep\n");
+                return false;
+            }
+        } else if (std::strcmp(key, "--eq-gain") == 0 ||
+                   std::strcmp(key, "--eq-sweep") == 0 ||
+                   std::strcmp(key, "--eq-q") == 0) {
+            const char* v = nextArg(); if (!v) return false;
+            char* end = nullptr;
+            const float value = std::strtof(v, &end);
+            const bool gain = std::strcmp(key, "--eq-gain") == 0;
+            const bool sweep = std::strcmp(key, "--eq-sweep") == 0;
+            const float minimum = gain ? -12.f : (sweep ? 300.f : 0.3f);
+            const float maximum = gain ? 12.f : (sweep ? 2500.f : 3.f);
+            // Inspect IEEE-754 exponent bits: isfinite/comparisons alone can be
+            // optimized away for NaN/Inf under the Release -ffast-math flags.
+            const bool finite = (std::bit_cast<std::uint32_t>(value) & 0x7f800000u)
+                                != 0x7f800000u;
+            if (end == v || *end != '\0' || !finite || value < minimum || value > maximum) {
+                std::fprintf(stderr, "Error: %s requires a number in [%g, %g]\n",
+                             key, minimum, maximum);
+                return false;
+            }
+            if (gain) args.eqGainDb = value;
+            else if (sweep) args.eqSweepHz = value;
+            else args.eqQ = value;
         } else if (std::strcmp(key, "--high-shelf-gain") == 0) {
             const char* v = nextArg(); if (!v) return false;
             args.eqHighShelfGainDb = static_cast<float>(std::atof(v));
@@ -355,6 +397,10 @@ int main(int argc, char** argv)
     params.set(hexcaster::ParamId::BloomDepth_dB,          args.bloomDepth);
     params.set(hexcaster::ParamId::BloomCompensation,     args.bloomCompensation);
 
+    params.set(hexcaster::ParamId::EqGain_dB, args.eqGainDb);
+    params.set(hexcaster::ParamId::EqSweepHz, args.eqSweepHz);
+    params.set(hexcaster::ParamId::EqQ, args.eqQ);
+
     hexcaster::MidiMap midiMap;
     for (const auto& m : args.midiMappings) {
         midiMap.map(m.cc, m.paramId);
@@ -374,6 +420,9 @@ int main(int argc, char** argv)
             {"NoiseGateAttackMs",     hexcaster::ParamId::NoiseGateAttackMs},
             {"NoiseGateReleaseMs",    hexcaster::ParamId::NoiseGateReleaseMs},
             {"NoiseGateHoldMs",       hexcaster::ParamId::NoiseGateHoldMs},
+            {"EqGain_dB",             hexcaster::ParamId::EqGain_dB},
+            {"EqSweepHz",             hexcaster::ParamId::EqSweepHz},
+            {"EqQ",                   hexcaster::ParamId::EqQ},
             {"HighShelfHz",           hexcaster::ParamId::HighShelfHz},
             {"HighShelfGain_dB",      hexcaster::ParamId::HighShelfGain_dB},
             {"HighShelfBw",           hexcaster::ParamId::HighShelfBw},
@@ -403,9 +452,9 @@ int main(int argc, char** argv)
     hexcaster::NamStage nam;
     nam.setInterfaceInputLevelDBu(args.inputLevelDBu);
 
-    hexcaster::ShelfEQ eq;
-    eq.setHighShelfGainDb(args.eqHighShelfGainDb);
-    eq.setLowShelfGainDb (args.eqLowShelfGainDb);
+    hexcaster::StandaloneEq eq(args.sweepEq);
+    eq.sync(params);
+    std::fprintf(stdout, "EQ: %s\n", args.sweepEq ? "sweep" : "shelf");
 
     hexcaster::GainStage masterVolume;
     masterVolume.setGainDb(args.masterVolumeDb);
@@ -423,7 +472,7 @@ int main(int argc, char** argv)
     pipeline.addStage(&bloomPreGain);   // stage 2: bloom pre-gain (dynamic)
     pipeline.addStage(&nam);            // stage 3: model calibration + amp model
     pipeline.addStage(&bloomPostGain);  // stage 4: bloom post-gain (dynamic)
-    pipeline.addStage(&eq);             // stage 5: post-NAM EQ
+    pipeline.addStage(&eq.stage());     // stage 5: post-NAM EQ
     pipeline.addStage(&masterVolume);   // stage 6: master volume (user)
     pipeline.addController(&bloom);
     pipeline.prepare(static_cast<float>(args.sampleRate),
@@ -533,12 +582,7 @@ int main(int argc, char** argv)
         bloom.setAttackMs          (params.get(hexcaster::ParamId::BloomAttackMs));
         bloom.setReleaseMs         (params.get(hexcaster::ParamId::BloomReleaseMs));
         bloom.setSensitivity       (params.get(hexcaster::ParamId::BloomSensitivity_dB));
-        eq.setHighShelfGainDb   (params.get(hexcaster::ParamId::HighShelfGain_dB));
-        eq.setHighShelfHz       (params.get(hexcaster::ParamId::HighShelfHz));
-        eq.setHighShelfBw       (params.get(hexcaster::ParamId::HighShelfBw));
-        eq.setLowShelfGainDb    (params.get(hexcaster::ParamId::LowShelfGain_dB));
-        eq.setLowShelfHz        (params.get(hexcaster::ParamId::LowShelfHz));
-        eq.setLowShelfBw        (params.get(hexcaster::ParamId::LowShelfBw));
+        eq.sync(params);
         masterVolume.setGainDb  (params.get(hexcaster::ParamId::MasterVolume_dB));
         inputMeter.measure(buf, n);
         pipeline.process(buf, n);
@@ -640,7 +684,7 @@ int main(int argc, char** argv)
 
         // Run TUI on the main thread (FTXUI owns the terminal here).
         {
-            hexcaster::tui::Tui tui(snapshotFn, params, midiMap, gQuit);
+            hexcaster::tui::Tui tui(snapshotFn, params, midiMap, gQuit, args.sweepEq);
             tui.run();
         }
 

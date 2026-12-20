@@ -33,7 +33,7 @@ namespace hexcaster::tui {
  *
  * Screens:
  *   0: Main  -- noise gate, input gain, master volume
- *   1: EQ    -- eq gain, sweep, Q
+ *   1: EQ    -- selected shelf or sweep controls
  *   2: Bloom -- envelope, pre/post gain, depth, compensation, sensitivity
  *
  * Keyboard shortcuts (vim-style):
@@ -53,11 +53,13 @@ public:
      * @param midiMap        Used to mark MIDI-controlled params as read-only.
      * @param quitFlag       Shared atomic quit flag (also set by signal handler).
      *                       Tui sets it to true on 'q' keypress.
+     * @param sweepEq        Show sweep controls when true, shelf controls otherwise.
      */
     Tui(std::function<MeterData()>   snapshotFn,
         ParamRegistry&               registry,
         const MidiMap&               midiMap,
-        std::atomic<bool>&           quitFlag);
+        std::atomic<bool>&           quitFlag,
+        bool                         sweepEq = false);
 
     ~Tui();
 
@@ -73,6 +75,8 @@ private:
     ParamRegistry&             registry_;
     const MidiMap&             midiMap_;
     std::atomic<bool>&         quitFlag_;
+
+    const bool                 sweepEq_;
 
     // --- FTXUI screen (owns the terminal) ---
     ftxui::ScreenInteractive   screen_;
