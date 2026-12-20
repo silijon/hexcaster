@@ -51,3 +51,19 @@ if(TARGET hexcaster_standalone)
       -DHEXCASTER=$<TARGET_FILE:hexcaster_standalone>
       -P ${CMAKE_CURRENT_SOURCE_DIR}/test_standalone_cli.cmake)
 endif()
+
+add_executable(hexcaster_combined_eq_tests test_combined_eq.cpp)
+target_include_directories(hexcaster_combined_eq_tests
+  PRIVATE ${CMAKE_SOURCE_DIR}/hosts/standalone)
+target_link_libraries(hexcaster_combined_eq_tests PRIVATE hexcaster_components hexcaster_params)
+add_test(NAME combined_eq COMMAND hexcaster_combined_eq_tests)
+
+if(HEXCASTER_BUILD_STANDALONE AND HEXCASTER_BUILD_TUI)
+  add_executable(hexcaster_eq_screen_tests
+    test_eq_screen.cpp
+    ${CMAKE_SOURCE_DIR}/hosts/standalone/tui/screens/eq_screen.cpp)
+  target_include_directories(hexcaster_eq_screen_tests
+    PRIVATE ${CMAKE_SOURCE_DIR}/hosts/standalone)
+  target_link_libraries(hexcaster_eq_screen_tests PRIVATE hexcaster_params ftxui::dom ftxui::screen)
+  add_test(NAME eq_screen COMMAND hexcaster_eq_screen_tests)
+endif()

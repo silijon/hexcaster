@@ -52,8 +52,8 @@ int main()
     params.set(ParamId::EqQ, 1.f);
 
     StandaloneEq defaultEq;
-    StandaloneEq explicitShelf(false);
-    StandaloneEq sweep(true);
+    StandaloneEq explicitShelf(EqMode::Shelf);
+    StandaloneEq sweep(EqMode::Sweep);
     defaultEq.sync(params);
     explicitShelf.sync(params);
     sweep.sync(params);

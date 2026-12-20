@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../meter_data.h"
+#include "../../eq_mode.h"
 #include "hexcaster/param_registry.h"
 #include "hexcaster/midi_map.h"
 
@@ -13,13 +14,13 @@ namespace hexcaster::tui {
  * EQ screen: controls for the EQ selected at startup.
  */
 
-std::vector<MeterDesc> buildEqScreenMeters(bool sweepEq);
+std::vector<MeterDesc> buildEqScreenMeters(EqMode mode);
 
 ftxui::Element renderEqScreen(const MeterData&              data,
                               const std::vector<MeterDesc>& meters,
                               int                           selectedIdx,
                               const ParamRegistry&          registry,
                               const MidiMap&                midiMap,
-                              bool                          sweepEq);
+                              EqMode                        mode);
 
 } // namespace hexcaster::tui

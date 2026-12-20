@@ -24,12 +24,12 @@ Tui::Tui(std::function<MeterData()>  snapshotFn,
          ParamRegistry&              registry,
          const MidiMap&              midiMap,
          std::atomic<bool>&          quitFlag,
-         bool                        sweepEq)
+         EqMode                      eqMode)
     : snapshotFn_(std::move(snapshotFn))
     , registry_(registry)
     , midiMap_(midiMap)
     , quitFlag_(quitFlag)
-    , sweepEq_(sweepEq)
+    , eqMode_(eqMode)
     , screen_(ftxui::ScreenInteractive::Fullscreen())
 {
     buildScreenDefs();
@@ -74,7 +74,7 @@ void Tui::buildScreenDefs()
     {
         ScreenDef s;
         s.name = "EQ";
-        s.meters = buildEqScreenMeters(sweepEq_);
+        s.meters = buildEqScreenMeters(eqMode_);
         screens_.push_back(std::move(s));
     }
 
@@ -236,7 +236,7 @@ ftxui::Element Tui::renderCurrentScreen()
         case 0: return renderMainScreen(snapshot_, currentMeters(), selectedMeter_,
                                         registry_, midiMap_);
         case 1: return renderEqScreen(snapshot_, currentMeters(), selectedMeter_,
-                                      registry_, midiMap_, sweepEq_);
+                                      registry_, midiMap_, eqMode_);
         case 2: return renderBloomScreen(snapshot_, currentMeters(), selectedMeter_,
                                          registry_, midiMap_);
         default: return ftxui::text("unknown screen");

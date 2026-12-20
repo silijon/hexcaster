@@ -44,7 +44,7 @@ enum class ParamId : uint32_t {
     // --- Master Volume ---
     MasterVolume_dB       = 70,  // Final output level before power amp [-60, +24] dB
 
-    // --- Shelf EQ (replaces Mid-Sweep EQ in the pipeline) ---
+    // --- Shelf EQ (also used alongside Mid-Sweep EQ in combined mode) ---
     HighShelfHz           = 80,  // High-shelf corner frequency [1000, 16000] Hz
     HighShelfGain_dB      = 81,  // High-shelf boost/cut [-32, +12] dB
     HighShelfBw           = 82,  // High-shelf bandwidth (octaves) [0.1, 4.0]

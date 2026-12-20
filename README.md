@@ -207,15 +207,58 @@ Add `--tui` when the TUI was enabled. Device and complete CLI discovery:
 ./build/hosts/standalone/hexcaster --help
 ```
 
-Select the post-NAM EQ at startup with `--eq shelf` (the default) or
-`--eq sweep`. Shelf mode uses `--low-shelf-gain` and `--high-shelf-gain`
-(each −32 to +12 dB). Sweep mode uses `--eq-gain` (−12 to +12 dB),
-`--eq-sweep` (100–2500 Hz), and `--eq-q` (0.3–10.0). Sweep defaults are
-0 dB, 1000 Hz, and Q 1.0. Only the selected EQ processes audio; settings
-for the other EQ have no effect. The selection is fixed until restart.
-The terminal UI shows controls for the selected EQ. MIDI mappings can use
-`EqGain_dB`, `EqSweepHz`, and `EqQ` in sweep mode, or the shelf parameters
-in shelf mode.
+Select the post-NAM EQ at startup with `--eq shelf` (the default),
+`--eq sweep`, or `--eq combined`. Combined mode applies bass and treble
+shelves alongside the mid-sweep band, after NAM/Bloom compensation and
+before master volume. It reuses the existing shelf stage's high → low
+order followed by the mid filter, with no additional audio buffering.
+The selection is fixed until restart. Legacy shelf and sweep modes keep
+their previous behavior; controls for inactive bands have no effect.
+
+| Band/control | CLI option | Range | Default |
+|---|---|---|---|
+| Bass gain | `--low-shelf-gain` | −32 to +12 dB | 0 dB |
+| Bass frequency | `--low-shelf-hz` | 40–1000 Hz | 175 Hz |
+| Mid gain | `--eq-gain` | −12 to +12 dB | 0 dB |
+| Mid frequency | `--eq-sweep` | 100–2500 Hz | 1000 Hz |
+| Mid Q | `--eq-q` | 0.3–10.0 | 1.0 |
+| Treble gain | `--high-shelf-gain` | −32 to +12 dB | 0 dB |
+| Treble frequency | `--high-shelf-hz` | 1000–16000 Hz | 3000 Hz |
+
+All three gains default to neutral; existing ranges and defaults are retained.
+Shelves retain the existing octave-bandwidth convention (default 1.5 octaves).
+Combined mode smooths changes over 10 ms and updates coefficients from smoothed
+parameters every 16 samples while controls move, preserving filter state.
+It supports sample rates of 8 kHz and above; effective frequencies are capped
+at 40% of the sample rate to keep the shelf bandwidth formula away from
+Nyquist. This cap has no effect on the ranges above at 48 kHz.
+There is no added clipping or automatic gain compensation: boosts can exceed
+0 dBFS, so use master volume and the existing output meter to manage headroom.
+Setting an individual gain to 0 dB makes that band neutral after settling;
+setting all three gains to zero gives the neutral combined response.
+
+With `--tui`, the combined EQ screen shows Bass, Mid, Mid Freq, Mid Q, and
+Treble. Shelf frequencies appear below the controls and are configurable
+through CLI or the existing MIDI parameter names. MIDI mappings remain
+unchanged: `LowShelfGain_dB`, `EqGain_dB`, `EqSweepHz`, `EqQ`, and
+`HighShelfGain_dB` control the five primary parameters in combined mode.
+`LowShelfHz`, `HighShelfHz`, `LowShelfBw`, and `HighShelfBw` also remain
+assignable. MIDI-assigned controls display their current values and are
+read-only from the keyboard. Existing frequency and Q mappings stay linear;
+no physical controls are remapped.
+
+An optional audition starting point for broad balance plus a 270 Hz cut:
+
+```sh
+--eq combined --low-shelf-gain -3 --low-shelf-hz 180 \
+  --eq-gain -4 --eq-sweep 270 --eq-q 3 \
+  --high-shelf-gain 2 --high-shelf-hz 2200
+```
+
+These are examples, not defaults. Keep your successful mid settings first,
+compare shelves and mid correction at similar perceived volume, then adjust
+by ear. Setting the mid gain to 0 dB lets you audition the shelves alone.
+Live MIDI/TUI changes do not overwrite startup settings.
 
 For example, add these options to your usual model and device arguments:
 
@@ -303,9 +346,7 @@ cmake --build build-debug-clap --target hexcaster_clap --parallel
 Build and run all registered tests:
 
 ```sh
-cmake --build build --target \
-  hexcaster_tests hexcaster_input_gain_tests hexcaster_nam_a2_tests \
-  --parallel "$(nproc)"
+cmake --build build --parallel "$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
@@ -486,7 +527,7 @@ Input
   → Pre-Gain Modulation (Bloom)
   → Neural Amp Model (NAM)
   → Post-Gain Compensation (Bloom)
-  → Post EQ (standalone: selectable shelf or mid-sweep tone shaping)
+  → Post EQ (standalone: selectable shelf, mid-sweep, or combined tone shaping)
   → Master Volume (fixed)
   → Output → Power Amp → Guitar Cabinet
 ```

@@ -1,6 +1,7 @@
 #pragma once
 
-#include "hexcaster/eq.h"
+#include "eq_mode.h"
+#include "hexcaster/combined_eq.h"
 #include "hexcaster/param_registry.h"
 
 namespace hexcaster {
@@ -9,14 +10,30 @@ namespace hexcaster {
 // selected stage is processed. Sync performs bounded atomic parameter reads.
 class StandaloneEq {
 public:
-    explicit StandaloneEq(bool sweep = false) : sweep_(sweep) {}
+    explicit StandaloneEq(EqMode mode = EqMode::Shelf) : mode_(mode) {}
 
-    ProcessorStage& stage() { return sweep_ ? static_cast<ProcessorStage&>(mid_)
-                                           : static_cast<ProcessorStage&>(shelf_); }
+    ProcessorStage& stage()
+    {
+        if (mode_ == EqMode::Combined) return combined_;
+        if (mode_ == EqMode::Sweep) return mid_;
+        return shelf_;
+    }
 
     void sync(const ParamRegistry& params)
     {
-        if (sweep_) {
+        if (mode_ == EqMode::Combined) {
+            CombinedEQ::Settings settings;
+            settings.lowGainDb = params.get(ParamId::LowShelfGain_dB);
+            settings.lowHz = params.get(ParamId::LowShelfHz);
+            settings.lowBandwidth = params.get(ParamId::LowShelfBw);
+            settings.midGainDb = params.get(ParamId::EqGain_dB);
+            settings.midHz = params.get(ParamId::EqSweepHz);
+            settings.midQ = params.get(ParamId::EqQ);
+            settings.highGainDb = params.get(ParamId::HighShelfGain_dB);
+            settings.highHz = params.get(ParamId::HighShelfHz);
+            settings.highBandwidth = params.get(ParamId::HighShelfBw);
+            combined_.setParameters(settings);
+        } else if (mode_ == EqMode::Sweep) {
             mid_.setGainDb(params.get(ParamId::EqGain_dB));
             mid_.setSweepHz(params.get(ParamId::EqSweepHz));
             mid_.setQ(params.get(ParamId::EqQ));
@@ -31,7 +48,8 @@ public:
     }
 
 private:
-    const bool sweep_;
+    const EqMode mode_;
+    CombinedEQ combined_;
     MidSweepEQ mid_;
     ShelfEQ shelf_;
 };

@@ -7,6 +7,7 @@ add_library(hexcaster_components STATIC
   components/src/nam_stage.cpp
   components/src/noise_gate.cpp
   components/src/eq.cpp
+  components/src/combined_eq.cpp
 )
 
 target_include_directories(hexcaster_components
